@@ -218,7 +218,15 @@ final class CameraModel: NSObject, ObservableObject {
         includePortraitData: Bool,
         flashMode: PhotoFlashMode
     ) -> AVCapturePhotoSettings {
-        let settings = AVCapturePhotoSettings()
+        let settings: AVCapturePhotoSettings
+        if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+            settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            if let codec = settings.availableEmbeddedThumbnailPhotoCodecTypes.first {
+                settings.embeddedThumbnailPhotoFormat = [AVVideoCodecKey: codec, AVVideoWidthKey: 512, AVVideoHeightKey: 512]
+            }
+        } else {
+            settings = AVCapturePhotoSettings()
+        }
         if photoOutput.maxPhotoQualityPrioritization == .quality {
             settings.photoQualityPrioritization = .quality
         }
@@ -721,7 +729,22 @@ final class CameraModel: NSObject, ObservableObject {
         videoInput = newInput
     }
 
-    private func saveToPhotos(data: Data) {
+    private func saveToPhotos(data original: Data) {
+        let data: Data
+        let styleWarning: String?
+        do {
+            // Our zoom and aspect-ratio crops can have nonstandard dimensions.
+            // Fit the style map to that image while retaining its depth items.
+            let options = StylePortOptions(sdr: true, converted: true)
+            data = try StylePorter().patch(original, options: options).data
+            styleWarning = nil
+        } catch StylePortError.alreadyHasTexture {
+            data = original
+            styleWarning = nil
+        } catch {
+            data = original
+            styleWarning = "Photo saved. Editable Styles unavailable."
+        }
         let latestThumbnail = makeLatestThumbnail(from: data)
         let save: () -> Void = { [weak self] in
             var placeholderIdentifier: String?
@@ -738,7 +761,7 @@ final class CameraModel: NSObject, ObservableObject {
                         self.latestPhotoImage = latestThumbnail
                         self.latestPhotoAssetIdentifier = placeholderIdentifier
                         self.successfulCaptureID = UUID()
-                        self.statusMessage = nil
+                        self.statusMessage = styleWarning
                     } else {
                         self.statusMessage = error?.localizedDescription ?? "Could not save photo"
                     }
@@ -1370,7 +1393,9 @@ final class CameraModel: NSObject, ObservableObject {
             return nil
         }
 
-        CGImageDestinationAddImage(destination, image, metadata as CFDictionary)
+        var properties = metadata
+        properties[kCGImageDestinationEmbedThumbnail as String] = true
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
 
         if let depthAuxiliaryInfo {
             CGImageDestinationAddAuxiliaryDataInfo(

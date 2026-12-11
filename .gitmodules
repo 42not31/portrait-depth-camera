@@ -1,0 +1,3 @@
+[submodule "Vendor/Shalielie"]
+	path = Vendor/Shalielie
+	url = https://github.com/nathanatgit/Shalielie.git

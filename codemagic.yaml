@@ -6,6 +6,8 @@ workflows:
     environment:
       xcode: latest
     scripts:
+      - name: Fetch pinned Photographic Styles source
+        script: git submodule update --init Vendor/Shalielie
       - name: Build unsigned iPhoneOS app
         script: |
           set -euo pipefail

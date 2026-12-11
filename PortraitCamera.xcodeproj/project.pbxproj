@@ -14,6 +14,21 @@
 		A10000010000000000000005 /* CamProSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000006 /* CamProSettings.swift */; };
 		A10000010000000000000006 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000007 /* SettingsView.swift */; };
 		A10000010000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000008 /* Assets.xcassets */; };
+		BD0000000000000000000000 /* AppleBytes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000000; };
+		BD0000000000000000000001 /* BinaryPlist.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000001; };
+		BD0000000000000000000002 /* ByteBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000002; };
+		BD0000000000000000000003 /* DonorProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000003; };
+		BD0000000000000000000004 /* Exif.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000004; };
+		BD0000000000000000000005 /* Graft.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000005; };
+		BD0000000000000000000006 /* HEIF.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000006; };
+		BD0000000000000000000007 /* ISOBoxes.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000007; };
+		BD0000000000000000000008 /* PeopleDetection.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000008; };
+		BD0000000000000000000009 /* StyleMaps.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000009; };
+		BD000000000000000000000A /* StylePortError.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000A; };
+		BD000000000000000000000B /* StylePorter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000B; };
+		BD000000000000000000000C /* Texture.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000C; };
+		BD000000000000000000000D /* Profiles in Resources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000D; };
+		BD000000000000000000000E /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000E; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -26,6 +41,21 @@
 		A20000010000000000000006 /* CamProSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CamProSettings.swift; sourceTree = "<group>"; };
 		A20000010000000000000007 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		A20000010000000000000008 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = PortraitCamera/Assets.xcassets; sourceTree = "<group>"; };
+		BC0000000000000000000000 /* AppleBytes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/AppleBytes.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000001 /* BinaryPlist.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/BinaryPlist.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000002 /* ByteBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/ByteBuffer.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000003 /* DonorProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/DonorProfile.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000004 /* Exif.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/Exif.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000005 /* Graft.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/Graft.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000006 /* HEIF.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/HEIF.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000007 /* ISOBoxes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/ISOBoxes.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000008 /* PeopleDetection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/PeopleDetection.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000009 /* StyleMaps.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/StyleMaps.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000000A /* StylePortError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/StylePortError.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000000B /* StylePorter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/StylePorter.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000000C /* Texture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/Texture.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000000D /* Profiles */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "Vendor/Shalielie/swiftPort/Resources/Profiles"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000000E /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Vendor/Shalielie/LICENSE"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -42,6 +72,21 @@
 		A40000010000000000000001 = {
 			isa = PBXGroup;
 			children = (
+				BC0000000000000000000000 /* AppleBytes.swift */,
+				BC0000000000000000000001 /* BinaryPlist.swift */,
+				BC0000000000000000000002 /* ByteBuffer.swift */,
+				BC0000000000000000000003 /* DonorProfile.swift */,
+				BC0000000000000000000004 /* Exif.swift */,
+				BC0000000000000000000005 /* Graft.swift */,
+				BC0000000000000000000006 /* HEIF.swift */,
+				BC0000000000000000000007 /* ISOBoxes.swift */,
+				BC0000000000000000000008 /* PeopleDetection.swift */,
+				BC0000000000000000000009 /* StyleMaps.swift */,
+				BC000000000000000000000A /* StylePortError.swift */,
+				BC000000000000000000000B /* StylePorter.swift */,
+				BC000000000000000000000C /* Texture.swift */,
+				BC000000000000000000000D /* Profiles */,
+				BC000000000000000000000E /* LICENSE */,
 				A40000010000000000000002 /* App */,
 				A40000010000000000000003 /* Camera */,
 				A40000010000000000000004 /* UI */,
@@ -141,7 +186,9 @@
 				isa = PBXResourcesBuildPhase;
 				buildActionMask = 2147483647;
 				files = (
-					A10000010000000000000007 /* Assets.xcassets in Resources */,
+					BD000000000000000000000D /* Profiles in Resources */,
+				BD000000000000000000000E /* LICENSE in Resources */,
+				A10000010000000000000007 /* Assets.xcassets in Resources */,
 				);
 				runOnlyForDeploymentPostprocessing = 0;
 			};
@@ -152,6 +199,19 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				BD0000000000000000000000 /* AppleBytes.swift in Sources */,
+				BD0000000000000000000001 /* BinaryPlist.swift in Sources */,
+				BD0000000000000000000002 /* ByteBuffer.swift in Sources */,
+				BD0000000000000000000003 /* DonorProfile.swift in Sources */,
+				BD0000000000000000000004 /* Exif.swift in Sources */,
+				BD0000000000000000000005 /* Graft.swift in Sources */,
+				BD0000000000000000000006 /* HEIF.swift in Sources */,
+				BD0000000000000000000007 /* ISOBoxes.swift in Sources */,
+				BD0000000000000000000008 /* PeopleDetection.swift in Sources */,
+				BD0000000000000000000009 /* StyleMaps.swift in Sources */,
+				BD000000000000000000000A /* StylePortError.swift in Sources */,
+				BD000000000000000000000B /* StylePorter.swift in Sources */,
+				BD000000000000000000000C /* Texture.swift in Sources */,
 				A10000010000000000000001 /* PortraitCameraApp.swift in Sources */,
 				A10000010000000000000002 /* CameraModel.swift in Sources */,
 				A10000010000000000000003 /* CameraPreview.swift in Sources */,
