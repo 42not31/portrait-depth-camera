@@ -1,0 +1,22 @@
+name: Build unsigned IPA
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Build device app
+        run: |
+          xcodebuild -project PortraitCamera.xcodeproj -scheme PortraitCamera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/PortraitCamera.app Payload/
+          ditto -c -k --keepParent Payload PortraitCamera-unsigned.ipa
+          unzip -t PortraitCamera-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PortraitCamera-unsigned
+          path: PortraitCamera-unsigned.ipa
