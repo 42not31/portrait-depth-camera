@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import ImageIO
+import Vision
 import Photos
 import SwiftUI
 import UIKit
@@ -91,6 +92,46 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var includeSemanticMattes = true
     @Published var includeDepthData = true
     @Published var includePortraitMatte = true
+
+    @Published private(set) var autoPortrait = false
+    private var autoPortraitInput = false
+    private var subjectSeenAt = -Double.infinity
+    func setAutoPortrait(_ enabled: Bool) {
+        sessionQueue.async {
+            guard !self.captureInFlight else { return }
+            self.autoPortraitInput = enabled
+            do {
+                if self.isSessionConfigured && self.captureMode == .photo {
+                    try self.replaceCameraInput(for: .photo)
+                    self.configurePhotoOutput(for: .photo)
+                }
+                self.subjectSeenAt = -Double.infinity
+                DispatchQueue.main.async { self.autoPortrait = enabled }
+            } catch {
+                self.autoPortraitInput = !enabled
+                DispatchQueue.main.async { self.statusMessage = "Automatic portrait camera unavailable" }
+            }
+        }
+    }
+    @Published var livePhotosEnabled = false
+    @Published private(set) var liveSupported = false
+    private var liveID: Int64?
+    private var liveStill: Data?
+    private var liveMovie: URL?
+    var liveFramingAvailable: Bool {
+        liveSupported && captureMode == .photo && zoomFactor <= 1.01 && photoAspectRatio == .fourThree
+            && styleAdjustment.isNeutral && cinematicLensEffect == .off
+    }
+    @Published var eyeFocusEnabled = true
+    @Published var portraitWarningsEnabled = true
+    @Published private(set) var portraitHint: String?
+    @Published private(set) var styledPreview: CGImage?
+    private let guideOutput = AVCaptureVideoDataOutput()
+    private let guideQueue = DispatchQueue(label: "camera.portrait-guides", qos: .userInitiated)
+    private var lastAnalysis = -Double.infinity
+    private var lastPreview = -Double.infinity
+    private var lastEye: CGPoint?
+    private var touchFocusUntil: TimeInterval = 0
 
     private let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -206,6 +247,7 @@ final class CameraModel: NSObject, ObservableObject {
                 // Photo mode asks for depth only when a cinematic lens is selected.
                 // If this camera cannot supply depth, capture remains clean and natural.
                 includePortraitData: requestedMode == .portrait
+                    || (self.autoPortraitInput && CACurrentMediaTime() - self.subjectSeenAt < 1.2 && !self.livePhotosEnabled)
                     || (requestedMode == .photo
                         && requestedCinematicEffect != .off
                         && self.activeCameraPosition == .back),
@@ -269,13 +311,15 @@ final class CameraModel: NSObject, ObservableObject {
         includePortraitData: Bool,
         flashMode: PhotoFlashMode
     ) {
-        photoOutput.capturePhoto(
-            with: makePhotoSettings(
-                includePortraitData: includePortraitData,
-                flashMode: flashMode
-            ),
-            delegate: self
-        )
+        let settings = makePhotoSettings(includePortraitData: includePortraitData, flashMode: flashMode)
+        if livePhotosEnabled && liveFramingAvailable && photoOutput.isLivePhotoCaptureEnabled {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
+            settings.livePhotoMovieFileURL = url
+            liveID = settings.uniqueID
+            liveMovie = url
+            liveStill = nil
+        }
+        photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
     func setCaptureMode(_ mode: CaptureMode) {
@@ -315,6 +359,7 @@ final class CameraModel: NSObject, ObservableObject {
             guard let self, self.isSessionConfigured, self.photoLens != lens else { return }
             do {
                 try self.replaceCameraInput(for: .photo, lens: lens)
+                self.configurePhotoOutput(for: .photo)
                 self.softwareZoomFactor = 1.0
                 DispatchQueue.main.async {
                     self.photoLens = lens
@@ -530,7 +575,8 @@ final class CameraModel: NSObject, ObservableObject {
             guard let self, let device = self.videoInput?.device else { return }
             do {
                 try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported {
+                self.touchFocusUntil = CACurrentMediaTime() + 4
+                if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus) {
                     device.focusPointOfInterest = point
                     device.focusMode = .continuousAutoFocus
                 }
@@ -580,6 +626,13 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func applyPhotoOutputMirroring() {
+        if let connection = guideOutput.connection(with: .video) {
+            if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+        }
         guard let connection = photoOutput.connection(with: .video),
               connection.isVideoMirroringSupported else { return }
         connection.automaticallyAdjustsVideoMirroring = false
@@ -593,6 +646,9 @@ final class CameraModel: NSObject, ObservableObject {
         if !withinExistingSessionConfiguration {
             session.beginConfiguration()
         }
+        let live = mode == .photo && photoOutput.isLivePhotoCaptureSupported
+        photoOutput.isLivePhotoCaptureEnabled = live
+        DispatchQueue.main.async { self.liveSupported = live }
         configureDepthDelivery(for: mode)
         applyVideoOrientation()
         applyPhotoOutputMirroring()
@@ -656,6 +712,13 @@ final class CameraModel: NSObject, ObservableObject {
 
                 guard self.session.canAddOutput(self.photoOutput) else { throw CameraError.unavailable }
                 self.session.addOutput(self.photoOutput)
+                if self.session.canAddOutput(self.guideOutput) {
+                    self.session.addOutput(self.guideOutput)
+                    self.guideOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
+                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
+                    self.guideOutput.alwaysDiscardsLateVideoFrames = true
+                    self.guideOutput.setSampleBufferDelegate(self, queue: self.guideQueue)
+                }
                 self.applyVideoOrientation()
                 self.applyPhotoOutputMirroring()
                 self.photoOutput.maxPhotoQualityPrioritization = .quality
@@ -690,7 +753,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func makeCamera(for mode: CaptureMode, lens: PhotoLens? = nil) throws -> AVCaptureDevice {
         if activeCameraPosition == .front,
-           mode == .portrait,
+           (mode == .portrait || autoPortraitInput),
            let trueDepth = AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front) {
             return trueDepth
         }
@@ -700,7 +763,7 @@ final class CameraModel: NSObject, ObservableObject {
             return frontCamera
         }
 
-        if mode == .portrait,
+        if (mode == .portrait || (autoPortraitInput && (lens ?? photoLens) == .wide)),
            let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
             return dualWide
         }
@@ -725,26 +788,35 @@ final class CameraModel: NSObject, ObservableObject {
             throw CameraError.unavailable
         }
         session.addInput(newInput)
+        if mode == .photo, camera.deviceType == .builtInDualWideCamera,
+           let wideZoom = camera.virtualDeviceSwitchOverVideoZoomFactors.first,
+           (try? camera.lockForConfiguration()) != nil {
+            camera.videoZoomFactor = CGFloat(wideZoom.doubleValue)
+            camera.unlockForConfiguration()
+        }
         session.commitConfiguration()
         videoInput = newInput
     }
 
-    private func saveToPhotos(data original: Data) {
+    private func saveToPhotos(data original: Data, motion: Data? = nil, liveFallback: Bool = false) {
+        var pairedMotion = motion
         let data: Data
         let styleWarning: String?
         do {
             // Our zoom and aspect-ratio crops can have nonstandard dimensions.
             // Fit the style map to that image while retaining its depth items.
-            let options = StylePortOptions(sdr: true, converted: true)
+            let options = StylePortOptions(livePhoto: motion != nil, sdr: true, converted: true)
             data = try StylePorter().patch(original, options: options).data
-            styleWarning = nil
+            styleWarning = liveFallback ? "Live motion unavailable. Still photo saved." : nil
         } catch StylePortError.alreadyHasTexture {
             data = original
-            styleWarning = nil
+            styleWarning = liveFallback ? "Live motion unavailable. Still photo saved." : nil
         } catch {
             data = original
+            pairedMotion = nil
             styleWarning = "Photo saved. Editable Styles unavailable."
         }
+        let video = pairedMotion
         let latestThumbnail = makeLatestThumbnail(from: data)
         let save: () -> Void = { [weak self] in
             var placeholderIdentifier: String?
@@ -752,6 +824,7 @@ final class CameraModel: NSObject, ObservableObject {
                 let request = PHAssetCreationRequest.forAsset()
                 placeholderIdentifier = request.placeholderForCreatedAsset?.localIdentifier
                 request.addResource(with: .photo, data: data, options: nil)
+                if let video { request.addResource(with: .pairedVideo, data: video, options: nil) }
             }) { success, error in
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -986,7 +1059,7 @@ final class CameraModel: NSObject, ObservableObject {
         let styledImage = applyStyleAdjustment(activeCaptureStyle, to: croppedImage)
 
         var depthAuxiliaryInfo: (CFString, CFDictionary)?
-        if includePortraitData, let depth = photo.depthData {
+        if let depth = photo.depthData {
             var depthType: NSString?
             if let originalInfo = depth.dictionaryRepresentation(forAuxiliaryDataType: &depthType),
                let depthType {
@@ -1000,7 +1073,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         var matteAuxiliaryInfo: (CFString, CFDictionary)?
-        if includePortraitData, let matte = photo.portraitEffectsMatte {
+        if let matte = photo.portraitEffectsMatte {
             var matteType: NSString?
             if let originalInfo = matte.dictionaryRepresentation(forAuxiliaryDataType: &matteType),
                let matteType {
@@ -1428,6 +1501,10 @@ final class CameraModel: NSObject, ObservableObject {
 
 extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if photo.resolvedSettings.uniqueID == liveID {
+            liveStill = error == nil ? photo.fileDataRepresentation() : nil
+            return
+        }
         if let error {
             finishCapture(with: error.localizedDescription)
             return
@@ -1467,7 +1544,42 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         saveToPhotos(data: data)
     }
 
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+                     duration: CMTime, photoDisplayTime: CMTime,
+                     resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        // The final capture callback follows this callback and owns both resources.
+        if error != nil { try? FileManager.default.removeItem(at: outputFileURL) }
+    }
+
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        if resolvedSettings.uniqueID == liveID {
+            let still = liveStill
+            let url = liveMovie
+            liveID = nil
+            liveMovie = nil
+            liveStill = nil
+            guard let still, let url else {
+                if let url { try? FileManager.default.removeItem(at: url) }
+                finishCapture(with: "Live Photo capture failed")
+                return
+            }
+            Task.detached(priority: .userInitiated) { [self] in
+                let styled = url.deletingPathExtension().appendingPathExtension("styled.mov")
+                defer {
+                    try? FileManager.default.removeItem(at: url)
+                    try? FileManager.default.removeItem(at: styled)
+                }
+                do {
+                    if let error { throw error }
+                    try await LivePhotoStyler.style(url, to: styled, texture: true)
+                    saveToPhotos(data: still, motion: try Data(contentsOf: styled))
+                } catch {
+                    saveToPhotos(data: still, liveFallback: true)
+                }
+            }
+            return
+        }
         if let error {
             finishCapture(with: error.localizedDescription)
         }
@@ -1476,4 +1588,99 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
 
 enum CameraError: Error {
     case unavailable
+}
+
+extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
+                       from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let now = CACurrentMediaTime()
+        let (style, eyes, warnings) = DispatchQueue.main.sync {
+            (styleAdjustment, eyeFocusEnabled && !manualControlsEnabled, portraitWarningsEnabled)
+        }
+        if !style.isNeutral && now - lastPreview >= 1.0 / 12 {
+            lastPreview = now
+            let input = CIImage(cvPixelBuffer: buffer)
+            let scale = min(1, 720 / max(input.extent.width, input.extent.height))
+            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            if let frame = ciContext.createCGImage(small, from: small.extent) {
+                let preview = applyStyleAdjustment(style, to: frame)
+                DispatchQueue.main.async { self.styledPreview = preview }
+            }
+        }
+        guard now - lastAnalysis >= 0.4 else { return }
+        lastAnalysis = now
+        let request = VNDetectFaceLandmarksRequest()
+        let animals = VNRecognizeAnimalsRequest()
+        let automatic = autoPortrait && captureMode == .photo
+        if eyes || warnings || automatic {
+            let requests: [VNRequest] = automatic ? [request, animals] : [request]
+            try? VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up, options: [:]).perform(requests)
+        }
+        if automatic, request.results?.isEmpty == false || animals.results?.contains(where: { $0.confidence > 0.55 }) == true {
+            sessionQueue.async { self.subjectSeenAt = now }
+        }
+        let face = request.results?.max { $0.boundingBox.width < $1.boundingBox.width }
+        var hint: String?
+        if let face {
+            let box = face.boundingBox
+            let topDown = CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height)
+            if warnings && clippedFace(in: buffer, region: topDown) {
+                hint = "Face highlights clipping"
+            } else if warnings && captureMode == .portrait && box.width > 0.64 {
+                // Face size is a proximity cue, not a calibrated distance measurement.
+                hint = "Step back for portrait depth"
+            }
+            if eyes, let eye = face.landmarks?.leftEye ?? face.landmarks?.rightEye, eye.pointCount > 0 {
+                let points = eye.normalizedPoints
+                let x = points.reduce(CGFloat.zero) { $0 + $1.x } / CGFloat(points.count)
+                let y = points.reduce(CGFloat.zero) { $0 + $1.y } / CGFloat(points.count)
+                let rect = CGRect(x: box.minX + x * box.width, y: 1 - box.minY - y * box.height,
+                                  width: 0.001, height: 0.001)
+                let sensor = output.metadataOutputRectConverted(fromOutputRect: rect.applying(CGAffineTransform(
+                    scaleX: CGFloat(CVPixelBufferGetWidth(buffer)), y: CGFloat(CVPixelBufferGetHeight(buffer)))))
+                let target = CGPoint(x: sensor.midX, y: sensor.midY)
+                sessionQueue.async {
+                    guard self.eyeFocusEnabled, !self.manualControlsEnabled, !self.captureInFlight,
+                          CACurrentMediaTime() > self.touchFocusUntil,
+                          let device = self.videoInput?.device,
+                          device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus),
+                          (try? device.lockForConfiguration()) != nil else { return }
+                    defer { device.unlockForConfiguration() }
+                    if let last = self.lastEye, hypot(last.x-target.x, last.y-target.y) < 0.035 { return }
+                    device.focusPointOfInterest = target
+                    device.focusMode = .continuousAutoFocus
+                    self.lastEye = target
+                }
+            }
+        } else {
+            sessionQueue.async { self.lastEye = nil }
+        }
+        let message = hint
+        DispatchQueue.main.async {
+            if self.portraitHint != message { self.portraitHint = message }
+            if self.styleAdjustment.isNeutral && self.styledPreview != nil { self.styledPreview = nil }
+        }
+    }
+
+    private func clippedFace(in buffer: CVPixelBuffer, region: CGRect) -> Bool {
+        guard CVPixelBufferGetPlaneCount(buffer) >= 1,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let address = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return false }
+        let pixels = address.assumingMemoryBound(to: UInt8.self)
+        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        var clipped = 0
+        for row in 0..<16 {
+            for column in 0..<16 {
+                let x = region.minX + region.width * (0.2 + CGFloat(column) / 25)
+                let y = region.minY + region.height * (0.2 + CGFloat(row) / 25)
+                if pixels[min(h-1,max(0,Int(y*CGFloat(h)))) * stride + min(w-1,max(0,Int(x*CGFloat(w))))] >= 250 {
+                    clipped += 1
+                }
+            }
+        }
+        return clipped >= 12
+    }
 }

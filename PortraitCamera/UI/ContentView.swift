@@ -10,6 +10,7 @@ struct ContentView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
 
+    @AppStorage("dualCropGuides") private var dualCropGuides = false
     @State private var focusPoint: CGPoint?
     @State private var focusAnimationID = UUID()
     @State private var showSettings = false
@@ -186,6 +187,18 @@ struct ContentView: View {
                 .frame(width: proxy.size.width, height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .overlay {
+                    if let frame = camera.styledPreview, !camera.styleAdjustment.isNeutral {
+                        Image(decorative: frame, scale: 1)
+                            .resizable().scaledToFill()
+                            .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
+                            .scaleEffect(max(1, camera.zoomFactor / max(1, camera.deviceZoomFactor)))
+                            .frame(width: proxy.size.width, height: previewHeight)
+                            .clipShape(RoundedRectangle(cornerRadius: 28))
+                            .allowsHitTesting(false)
+                    }
+                    if dualCropGuides {
+                        CropGuides().allowsHitTesting(false)
+                    }
                     if settings.showGrid {
                         GridOverlay().allowsHitTesting(false)
                     }
@@ -195,6 +208,34 @@ struct ContentView: View {
                             .position(focusPoint)
                     }
                         }
+                .overlay(alignment: .topLeading) {
+                    HStack(spacing: 8) {
+                        Menu {
+                            Toggle("Automatic portraits", isOn: Binding(get: { camera.autoPortrait },
+                                set: { camera.setAutoPortrait($0) }))
+                            Toggle("Live Photo", isOn: $camera.livePhotosEnabled)
+                                .disabled(!camera.liveFramingAvailable)
+                            Toggle("Eye autofocus", isOn: $camera.eyeFocusEnabled)
+                            Toggle("Portrait warnings", isOn: $camera.portraitWarningsEnabled)
+                            Toggle("Shorts and widescreen guides", isOn: $dualCropGuides)
+                        } label: {
+                            Image(systemName: "viewfinder").frame(width: 44, height: 44)
+                        }
+                        .camProGlass(Circle())
+                        .accessibilityLabel("Camera guides")
+                        if camera.livePhotosEnabled && camera.liveFramingAvailable {
+                            Image(systemName: "livephoto").foregroundStyle(.yellow)
+                                .frame(width: 36, height: 36).camProGlass(Circle())
+                                .accessibilityLabel("Live Photo on")
+                        }
+                        if camera.portraitWarningsEnabled, let hint = camera.portraitHint {
+                            Text(hint).font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12).frame(minHeight: 36)
+                                .camProGlass(Capsule())
+                        }
+                    }
+                    .padding(12)
+                }
                 .frame(
                     width: proxy.size.width,
                     height: availableHeight,
@@ -285,6 +326,9 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 20)
+        .frame(height: 54)
+        .camProGlass(Capsule())
+        .padding(.horizontal, 12)
         .frame(height: 58)
     }
 
@@ -1366,5 +1410,23 @@ private struct FocusReticle: View {
                     withAnimation(.easeOut(duration: 0.2)) { visible = false }
                 }
             }
+    }
+}
+
+private struct CropGuides: View {
+    var body: some View {
+        Canvas { context, size in
+            for (ratio, label) in [(CGFloat(9.0/16.0), "9:16"), (CGFloat(16.0/9.0), "16:9")] {
+                let w = min(size.width, size.height * ratio)
+                let h = w / ratio
+                let rect = CGRect(x: (size.width-w)/2, y: (size.height-h)/2, width: w, height: h)
+                let path = Path(rect.insetBy(dx: 1, dy: 1))
+                context.stroke(path, with: .color(.black.opacity(0.55)), lineWidth: 3)
+                context.stroke(path, with: .color(.white.opacity(0.9)), lineWidth: 1)
+                context.draw(Text(label).font(.caption2.bold()).foregroundColor(.white),
+                             at: CGPoint(x: rect.maxX-6, y: rect.minY+6), anchor: .topTrailing)
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

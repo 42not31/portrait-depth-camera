@@ -29,6 +29,10 @@
 		BD000000000000000000000C /* Texture.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000C; };
 		BD000000000000000000000D /* Profiles in Resources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000D; };
 		BD000000000000000000000E /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000000E; };
+		BD0000000000000000000028 /* LivePhotoVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000028; };
+		BD0000000000000000000029 /* LivePhotoAperture.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0000000000000000000029; };
+		BD000000000000000000002A /* LinearThumbnailEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000002A; };
+		BD000000000000000000002B /* LivePhotoStyler.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC000000000000000000002B; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -56,6 +60,10 @@
 		BC000000000000000000000C /* Texture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/Texture.swift"; sourceTree = SOURCE_ROOT; };
 		BC000000000000000000000D /* Profiles */ = {isa = PBXFileReference; lastKnownFileType = folder; path = "Vendor/Shalielie/swiftPort/Resources/Profiles"; sourceTree = SOURCE_ROOT; };
 		BC000000000000000000000E /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Vendor/Shalielie/LICENSE"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000028 /* LivePhotoVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/LivePhotoVideo.swift"; sourceTree = SOURCE_ROOT; };
+		BC0000000000000000000029 /* LivePhotoAperture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/LivePhotoAperture.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000002A /* LinearThumbnailEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Vendor/Shalielie/swiftPort/Sources/StylePortCore/LinearThumbnailEncoder.swift"; sourceTree = SOURCE_ROOT; };
+		BC000000000000000000002B /* LivePhotoStyler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PortraitCamera/Camera/LivePhotoStyler.swift"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -87,6 +95,10 @@
 				BC000000000000000000000C /* Texture.swift */,
 				BC000000000000000000000D /* Profiles */,
 				BC000000000000000000000E /* LICENSE */,
+				BC0000000000000000000028 /* LivePhotoVideo.swift */,
+				BC0000000000000000000029 /* LivePhotoAperture.swift */,
+				BC000000000000000000002A /* LinearThumbnailEncoder.swift */,
+				BC000000000000000000002B /* LivePhotoStyler.swift */,
 				A40000010000000000000002 /* App */,
 				A40000010000000000000003 /* Camera */,
 				A40000010000000000000004 /* UI */,
@@ -212,6 +224,10 @@
 				BD000000000000000000000A /* StylePortError.swift in Sources */,
 				BD000000000000000000000B /* StylePorter.swift in Sources */,
 				BD000000000000000000000C /* Texture.swift in Sources */,
+				BD0000000000000000000028 /* LivePhotoVideo.swift */,
+				BD0000000000000000000029 /* LivePhotoAperture.swift */,
+				BD000000000000000000002A /* LinearThumbnailEncoder.swift */,
+				BD000000000000000000002B /* LivePhotoStyler.swift */,
 				A10000010000000000000001 /* PortraitCameraApp.swift in Sources */,
 				A10000010000000000000002 /* CameraModel.swift in Sources */,
 				A10000010000000000000003 /* CameraPreview.swift in Sources */,
