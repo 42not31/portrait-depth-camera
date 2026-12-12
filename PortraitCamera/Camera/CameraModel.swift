@@ -266,21 +266,76 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     deinit {
+        for token in observers { NotificationCenter.default.removeObserver(token) }
         if let orientationObserver { NotificationCenter.default.removeObserver(orientationObserver) }
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
         if let foregroundObserver { NotificationCenter.default.removeObserver(foregroundObserver) }
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
     }
 
+    private var wantsCamera = false
+    private var lastRecovery = -Double.infinity
+    private var observers: [NSObjectProtocol] = []
+
+    private func observeSession() {
+        let center = NotificationCenter.default
+        for event in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.interruptionEndedNotification,
+                      AVCaptureSession.runtimeErrorNotification, AVCaptureSession.didStopRunningNotification,
+                      AVCaptureSession.didStartRunningNotification] {
+            observers.append(center.addObserver(forName: event, object: session, queue: nil) { [weak self] note in
+                let reset = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code == AVError.Code.mediaServicesWereReset.rawValue
+                DispatchQueue.main.async {
+                    guard let self, self.wantsCamera, !self.settingsVisible else { return }
+                    if event == AVCaptureSession.wasInterruptedNotification {
+                        self.isRunning = false
+                        self.statusMessage = "Camera interrupted"
+                    } else if event == AVCaptureSession.interruptionEndedNotification || reset {
+                        guard UIApplication.shared.applicationState == .active else { return }
+                        let now = CACurrentMediaTime()
+                        if reset && now - self.lastRecovery < 5 {
+                            self.isRunning = false
+                            self.statusMessage = "Camera paused"
+                            return
+                        }
+                        self.lastRecovery = now
+                        self.start()
+                    } else if event == AVCaptureSession.runtimeErrorNotification {
+                        self.isRunning = false
+                        self.statusMessage = "Camera paused"
+                    } else {
+                        self.isRunning = event == AVCaptureSession.didStartRunningNotification
+                    }
+                }
+            })
+        }
+    }
+
+    private func publishRunningState() {
+        let ready = session.isRunning && !session.isInterrupted
+        DispatchQueue.main.async {
+            guard self.wantsCamera else { return }
+            self.isRunning = ready
+            if ready && ["Camera interrupted", "Camera paused", "Camera setup failed"].contains(self.statusMessage ?? "") {
+                self.statusMessage = nil
+            }
+        }
+    }
+
     func start() {
         guard !settingsVisible else { return }
+        wantsCamera = true
+        if observers.isEmpty { observeSession() }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
+            permissionDenied = false
             configureIfNeeded()
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 if granted {
-                    self?.configureIfNeeded()
+                    DispatchQueue.main.async {
+                        guard let self, self.wantsCamera else { return }
+                        self.start()
+                    }
                 } else {
                     DispatchQueue.main.async { self?.permissionDenied = true }
                 }
@@ -291,11 +346,12 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     func stop() {
+        wantsCamera = false
+        isRunning = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
             guard self.session.isRunning else { return }
             self.session.stopRunning()
-            DispatchQueue.main.async { self.isRunning = false }
         }
     }
 
@@ -750,7 +806,7 @@ final class CameraModel: NSObject, ObservableObject {
 
         // Keep the crop software-based so the preview and saved image stay aligned.
         sessionQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, !self.liveRequested else { return }
             self.softwareZoomFactor = desired
             DispatchQueue.main.async {
                 self.zoomFactor = desired
@@ -915,8 +971,8 @@ final class CameraModel: NSObject, ObservableObject {
             if self.isSessionConfigured {
                 if !self.session.isRunning {
                     self.session.startRunning()
-                    DispatchQueue.main.async { self.isRunning = true }
                 }
+                self.publishRunningState()
                 return
             }
 
@@ -956,6 +1012,8 @@ final class CameraModel: NSObject, ObservableObject {
 
                 self.isSessionConfigured = true
             } catch {
+                for output in self.session.outputs { self.session.removeOutput(output) }
+                for input in self.session.inputs { self.session.removeInput(input) }
                 self.session.commitConfiguration()
                 self.videoInput = nil
                 DispatchQueue.main.async {
@@ -966,10 +1024,9 @@ final class CameraModel: NSObject, ObservableObject {
 
             self.session.commitConfiguration()
             self.session.startRunning()
-
+            self.publishRunningState()
             DispatchQueue.main.async {
                 self.isConfigured = true
-                self.isRunning = true
                 self.deviceZoomFactor = 1.0
                 self.zoomFactor = 1.0
                 self.isUsingFrontCamera = false
@@ -1983,7 +2040,9 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                 self.isCapturing = false
             }
             self.saveQueue.async {
-                self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
+                autoreleasepool {
+                    self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
+                }
             }
         }
     }
@@ -1997,20 +2056,26 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard showsEffects || meter || portraitWarningsEnabled || (eyeFocusEnabled && !manualControlsEnabled) else { return }
         let now = CACurrentMediaTime()
         let thermal = ProcessInfo.processInfo.thermalState
         let constrained = economical || thermal != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
-        let interval = constrained ? 1.0 / 15 : 1.0 / 30
+        let hot = thermal == .serious || thermal == .critical
+        let interval = hot ? 1.0 / 10 : (constrained ? 1.0 / 15 : 1.0 / 30)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         let tick = timestamp.isFinite ? timestamp : now
-        if meter && !livePhotosEnabled && now - lastMeter > (constrained ? 0.6 : 0.2) {
+        if meter && !hot && !livePhotosEnabled && now - lastMeter > (constrained ? 0.6 : 0.2) {
             lastMeter = now
             measure(buffer)
         }
         if showsEffects && (tick < lastPreview || tick - lastPreview >= interval - 0.002) {
             lastPreview = tick
-            let input = CIImage(cvPixelBuffer: buffer)
-            let scale = min(1, (constrained ? 448 : 704) / max(input.extent.width, input.extent.height))
+            let full = CIImage(cvPixelBuffer: buffer)
+            let factor = max(1, zoomFactor / max(1, deviceZoomFactor))
+            let rect = full.extent.insetBy(dx: full.extent.width * (1 - 1/factor) / 2,
+                                           dy: full.extent.height * (1 - 1/factor) / 2)
+            let input = full.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+            let scale = min(1, (hot ? 352 : (constrained ? 448 : 704)) / max(input.extent.width, input.extent.height))
             let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let display = hideGrade ? small : lensLook(small, effect: cinematicLensEffect, vertical: false, strength: lensStrength)
             var result = hideGrade ? small : styleImage(styleAdjustment, source: display)
@@ -2023,7 +2088,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         let eyes = eyeFocusEnabled && !manualControlsEnabled
         let warnings = portraitWarningsEnabled
-        guard !isCapturing, !configuring, thermal != .critical, eyes || warnings,
+        guard !isCapturing, !configuring, !hot, eyes || warnings,
               now - lastAnalysis >= (constrained ? 1.3 : 0.5),
               analysisSlot.wait(timeout: .now()) == .success else { return }
         lastAnalysis = now

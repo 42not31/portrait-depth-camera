@@ -86,6 +86,7 @@ struct ContentView: View {
         // Cinematic Lens is intentionally its own item, alongside rather than
         // inside the Photographic Styles control.
         items += [.lens, .aspectRatio, .flash, .exposure, .style, .cinematic, .settings]
+        if camera.customExposure { items.removeAll { $0 == .flash } }
         if camera.autoPortrait || camera.cinematicLensEffect != .off { items.removeAll { $0 == .lens } }
         return items
     }
@@ -101,7 +102,7 @@ struct ContentView: View {
                 .zIndex(2)
                 .frame(height: 48)
                 .padding(.horizontal, 12)
-                .disabled(camera.configuring || camera.isCapturing || remaining > 0)
+                .disabled(!camera.isRunning || camera.configuring || camera.isCapturing || remaining > 0)
             previewSurface
                 .overlay {
                     if remaining > 0 {
@@ -130,7 +131,7 @@ struct ContentView: View {
             bottomControlSystem
                 .zIndex(2)
                 .fixedSize(horizontal: false, vertical: true)
-                .disabled(camera.configuring || camera.isCapturing)
+                .disabled(!camera.isRunning || camera.configuring || camera.isCapturing)
         }
         .padding(.vertical, 4)
         .background(Color.black.ignoresSafeArea())
@@ -140,9 +141,14 @@ struct ContentView: View {
         .overlay {
             if camera.permissionDenied {
                 permissionCard
+            } else if (camera.isConfigured || camera.statusMessage == "Camera setup failed") && !camera.isRunning && !showSettings && scenePhase == .active {
+                Button { camera.start() } label: {
+                    Label("Resume camera", systemImage: "arrow.clockwise").padding()
+                }.camProGlass(Capsule())
             }
         }
         .overlay { captureFeedbackOverlay }
+        .onChange(of: camera.isRunning) { _, running in if !running { cancelTimer() } }
         .overlay(alignment: .top) {
             if let message = camera.statusMessage, !camera.permissionDenied {
                 Button { camera.statusMessage = nil } label: {
@@ -154,7 +160,14 @@ struct ContentView: View {
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: editing)
         .onChange(of: economical, initial: true) { _, value in camera.economical = value }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { cancelTimer(); camera.comparing = false }
+            if phase != .active {
+                cancelTimer()
+                camera.comparing = false
+                loupe = false
+                focusPoint = nil
+            } else if !showSettings && !camera.isRunning {
+                camera.start()
+            }
         }
         .onChange(of: showSettings) { _, shown in
             camera.settingsVisible = shown
@@ -232,7 +245,6 @@ struct ContentView: View {
                     if camera.showsEffects {
                         EffectSurface(display: camera.effectDisplay)
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
-                            .scaleEffect(max(1, camera.zoomFactor / max(1, camera.deviceZoomFactor)))
                             .frame(width: previewWidth, height: previewHeight)
                             .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                             .allowsHitTesting(false)
@@ -319,7 +331,7 @@ struct ContentView: View {
                     } label: {
                         Text(camera.photoAspectRatio.title).font(.subheadline.weight(.semibold))
                             .frame(minWidth: 48, minHeight: 44)
-                    }.accessibilityLabel("Aspect ratio")
+                    }.camProGlass(Capsule()).accessibilityLabel("Aspect ratio")
                 }
                 if interval > 0 { Image(systemName: "timer").accessibilityLabel("Interval shooting") } else if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
                 if camera.rawAvailable && !minimal {
@@ -347,6 +359,9 @@ struct ContentView: View {
 
     private var pipelineBadge: String? {
         guard camera.captureMode == .photo else { return nil }
+        if camera.customExposure {
+            return "ISO \(Int(camera.isoValue))  ·  1/\(Int(camera.shutterRate.rounded())) s"
+        }
         if camera.rawEnabled && camera.rawAvailable { return "RAW + PHOTO" }
         if camera.livePhotosEnabled { return camera.liveFramingAvailable ? "LIVE" : "LIVE UNAVAILABLE" }
         if camera.autoPortrait { return camera.depthCaptureAvailable && camera.includeDepthData ? "AUTO DEPTH" : "DEPTH UNAVAILABLE" }
@@ -417,7 +432,8 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 92)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 34))
+                .background(.black.opacity(0.36), in: Capsule())
+                .camProGlass(Capsule())
                 .padding(.horizontal, 8)
             }
             .padding(.bottom, 6)
@@ -431,6 +447,7 @@ struct ContentView: View {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
+                        .id(camera.successfulCaptureID).transition(.opacity)
                 } else {
                     Image(systemName: "photo")
                         .font(.system(size: 18, weight: .semibold))
@@ -446,7 +463,8 @@ struct ContentView: View {
         .buttonStyle(CameraPressStyle())
         .disabled(camera.latestPhotoAssetIdentifier == nil)
         .opacity(camera.latestPhotoAssetIdentifier == nil ? 0.55 : 1)
-        .accessibilityLabel("Open latest photo in Photos")
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: camera.successfulCaptureID)
+        .accessibilityLabel("Open Photos")
     }
 
     private var zoomButton: some View {
@@ -456,6 +474,7 @@ struct ContentView: View {
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(Color.white)
                 .frame(width: 48, height: 48)
+                .contentTransition(.numericText())
                 .camProGlass(Circle())
         }
         .buttonStyle(CameraPressStyle())
@@ -545,48 +564,27 @@ struct ContentView: View {
     }
 
     private var controlMenu: some View {
-        VStack(spacing: 5) {
-            if settings.menuDisplayStyle == .iconsAndText {
-                HStack(spacing: 8) {
-                    Image(systemName: camera.captureMode == .photo ? "camera" : "camera.aperture")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(camera.captureMode == .photo ? "PHOTO" : "PORTRAIT")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .tracking(1.2)
-                    Spacer(minLength: 0)
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .foregroundStyle(Color.primary)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 2)
-            }
-
+        let compact = settings.menuDisplayStyle == .iconsOnly
+        let columns = min(visibleMenuItems.count, compact ? 4 : (visibleMenuItems.count == 5 || visibleMenuItems.count == 6 ? 3 : 4))
+        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
             ForEach(visibleMenuItems) { item in
                 Button { performMenuAction(item) } label: {
-                    CameraMenuRow(
-                        item: item,
-                        valueText: menuValueText(item),
-                        isSelected: activeMenuItem == item,
-                        displayStyle: settings.menuDisplayStyle
-                    )
+                    CameraMenuRow(item: item, valueText: menuValueText(item), displayStyle: settings.menuDisplayStyle)
                 }
                 .buttonStyle(CameraPressStyle())
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
                 .accessibilityLabel(item.accessibilityLabel)
+                .accessibilityValue(menuValueText(item) ?? "")
             }
         }
-        .padding(settings.menuDisplayStyle == .iconsOnly ? 6 : 7)
-        .frame(width: settings.menuDisplayStyle == .iconsOnly ? 60 : 212)
-        .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .camProGlass(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.30), radius: 16, y: 8)
+        .padding(9)
+        .frame(width: min(358, CGFloat(columns) * (compact ? 62 : 85) + 18))
+        .background(.black.opacity(0.44), in: shape)
+        .camProGlass(shape)
+        .overlay(shape.stroke(.white.opacity(0.15), lineWidth: 0.7))
+        .padding(.bottom, 8)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Camera menu")
+        .accessibilityLabel("Camera controls")
     }
 
     @ViewBuilder
@@ -899,9 +897,9 @@ struct ContentView: View {
         case .aspectRatio:
             return camera.photoAspectRatio.title
         case .flash:
-            return camera.photoFlashMode.title
+            return camera.customExposure ? "Off" : camera.photoFlashMode.title
         case .exposure:
-            return String(format: "%+.1f EV", camera.exposureBias)
+            return camera.customExposure ? "ISO \(Int(camera.isoValue))" : String(format: "%+.1f EV", camera.exposureBias)
         case .style:
             return camera.styleAdjustment.isNeutral ? "OFF" : "ON"
         case .cinematic:
@@ -989,7 +987,7 @@ struct ContentView: View {
             modeButton(.portrait)
         }
         .padding(3)
-        .frame(width: 176, height: 42)
+        .frame(width: 184, height: 44)
         .background(Color.black.opacity(0.14), in: Capsule())
         .camProGlass(Capsule())
         .overlay {
@@ -1003,9 +1001,7 @@ struct ContentView: View {
     private func modeButton(_ mode: CaptureMode) -> some View {
         let isSelected = displayedCaptureMode == mode
         return Button {
-            withAnimation(.easeInOut(duration: 0.32)) {
-                displayedCaptureMode = mode
-            }
+            guard mode != camera.captureMode else { return }
             camera.setCaptureMode(mode)
             focusPoint = nil
             dismissMenu()
@@ -1136,46 +1132,32 @@ private enum CameraMenuItem: String, CaseIterable, Identifiable, Hashable {
 private struct CameraMenuRow: View {
     let item: CameraMenuItem
     let valueText: String?
-    let isSelected: Bool
     let displayStyle: MenuDisplayStyle
 
+    private var title: String {
+        switch item {
+        case .style: return "Styles"
+        case .cinematic: return "Cinema"
+        case .aspectRatio: return "Ratio"
+        default: return item.title
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+        VStack(spacing: 4) {
             Image(systemName: item.systemImage)
-                .font(.system(size: 14, weight: .semibold))
-                .symbolRenderingMode(.hierarchical)
-                .frame(width: 24, height: 24)
-                .foregroundStyle(.primary)
-
+                .font(.system(size: 18, weight: .medium))
+                .frame(height: 24)
             if displayStyle == .iconsAndText {
-                Text(item.title)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                Spacer(minLength: 0)
-            }
-
-            if displayStyle == .iconsAndText, let valueText {
-                Text(valueText)
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .tracking(0.4)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Text(title).font(.caption.weight(.semibold))
+                Text(valueText ?? " ").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 8)
-                .frame(width: displayStyle == .iconsOnly ? 44 : 192, height: 44)
-        .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isSelected ? CamProTheme.accent.opacity(0.22) : Color.white.opacity(0.07))
-        }
-        .overlay {
-            if isSelected {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .stroke(CamProTheme.accent.opacity(0.44), lineWidth: 0.8)
-            }
-        }
-        .camProGlass(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .lineLimit(1).minimumScaleFactor(0.75)
+        .frame(maxWidth: .infinity, minHeight: displayStyle == .iconsOnly ? 52 : 80)
+        .background(.white.opacity(0.09), in: shape)
+        .contentShape(shape)
     }
 }
 

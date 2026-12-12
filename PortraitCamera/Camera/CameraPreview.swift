@@ -145,7 +145,6 @@ final class PreviewView: UIView {
         }
         guard gesture.state == .began || gesture.state == .changed else { return }
         let desired = min(max(pinchStartZoom * gesture.scale, 1.0), 5.0)
-        setDigitalZoom(desired)
         onZoomChanged?(desired)
     }
 
@@ -186,6 +185,7 @@ final class EffectDisplay {
         layer.colorspace = colorSpace
         layer.maximumDrawableCount = 2
         layer.allowsNextDrawableTimeout = true
+        layer.presentsWithTransaction = false
     }
 
     func draw(_ input: CIImage) {
@@ -219,8 +219,8 @@ struct EffectSurface: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             output.frame = bounds
-            output.drawableSize = CGSize(width: (bounds.width * scale).rounded(),
-                                         height: (bounds.height * scale).rounded())
+            let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+            if output.drawableSize != size { output.drawableSize = size }
             CATransaction.commit()
         }
     }
