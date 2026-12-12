@@ -1,3 +1,4 @@
+import CoreMotion
 import Combine
 import AVFoundation
 import SwiftUI
@@ -21,6 +22,12 @@ struct ContentView: View {
     private var accent: Color { .white }
     private var editing: Bool { activeMenuItem == .style }
 
+    @AppStorage("horizonGuide") private var horizon = false
+    @AppStorage("primeBar") private var primes = true
+    @State private var loupe = false
+    @State private var interval = 0
+    @State private var sequenceCount = 5
+    @State private var seriesLeft = 0
     @State private var timerSeconds = 0
     @State private var remaining = 0
     @State private var countdown: Task<Void, Never>?
@@ -95,7 +102,7 @@ struct ContentView: View {
             previewSurface
                 .overlay {
                     if remaining > 0 {
-                        Text("\(remaining)").font(.system(size: 66, weight: .medium, design: .rounded))
+                        Text(interval > 0 ? "\(remaining)s · \(seriesLeft) left" : "\(remaining)").font(.system(size: interval > 0 ? 22 : 66, weight: .medium, design: .rounded))
                             .monospacedDigit().contentTransition(.numericText(countsDown: true))
                             .shadow(radius: 8).allowsHitTesting(false)
                     }
@@ -227,6 +234,13 @@ struct ContentView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                             .allowsHitTesting(false)
                     }
+                }
+                .scaleEffect(loupe && activeMenuItem == .focus ? 3 : 1)
+                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .overlay {
+                    if horizon && scenePhase == .active && !showSettings && !editing {
+                        HorizonGuide().allowsHitTesting(false)
+                    }
                     if dualCropGuides {
                         CropGuides().allowsHitTesting(false)
                     }
@@ -304,7 +318,7 @@ struct ContentView: View {
                             .frame(minWidth: 48, minHeight: 44)
                     }.accessibilityLabel("Aspect ratio")
                 }
-                if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
+                if interval > 0 { Image(systemName: "timer").accessibilityLabel("Interval shooting") } else if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
                 if camera.rawAvailable && !minimal {
                     Button { camera.rawEnabled.toggle() } label: {
                         Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? Color.black : .white)
@@ -351,6 +365,18 @@ struct ContentView: View {
                 Text("3 seconds").tag(3)
                 Text("10 seconds").tag(10)
             }
+            Menu("Interval shooting") {
+                Picker("Delay between frames", selection: $interval) {
+                    Text("Off").tag(0)
+                    ForEach([3, 5, 10, 30], id: \.self) { Text("\($0) seconds").tag($0) }
+                }
+                Picker("Frames", selection: $sequenceCount) {
+                    ForEach([3, 5, 10, 20], id: \.self) { Text("\($0) frames").tag($0) }
+                }
+            }
+            Toggle("Level", isOn: $horizon)
+            Toggle("Prime crops", isOn: $primes)
+            Toggle("Hide looks until capture", isOn: $camera.hideGrade)
             Toggle("Histogram & highlights", isOn: $camera.meter).disabled(camera.livePhotosEnabled)
             Toggle("Focus peaking", isOn: $camera.peaking).disabled(camera.livePhotosEnabled)
             Toggle("Low power preview", isOn: $economical)
@@ -435,21 +461,36 @@ struct ContentView: View {
     private func cancelTimer() {
         countdown?.cancel()
         countdown = nil
+        seriesLeft = 0
         remaining = 0
     }
 
     private func shoot() {
-        if remaining > 0 { cancelTimer(); return }
+        if countdown != nil { cancelTimer(); return }
         dismissMenu()
-        guard timerSeconds > 0 else { camera.capturePhoto(); return }
+        guard timerSeconds > 0 || interval > 0 else { camera.capturePhoto(); return }
+        seriesLeft = interval > 0 ? sequenceCount : 1
         remaining = timerSeconds
         countdown = Task { @MainActor in
-            while remaining > 0 {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                guard !Task.isCancelled else { return }
-                withAnimation(.snappy) { remaining -= 1 }
+            defer {
+                if !Task.isCancelled { countdown = nil; remaining = 0; seriesLeft = 0 }
             }
-            if scenePhase == .active { camera.capturePhoto() }
+            while seriesLeft > 0 {
+                while remaining > 0 {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    remaining -= 1
+                }
+                guard !Task.isCancelled, scenePhase == .active, camera.isRunning else { return }
+                guard !camera.saveQueueFull, !camera.isCapturing, !camera.configuring,
+                      ProcessInfo.processInfo.thermalState != .critical else {
+                    camera.statusMessage = "Timer stopped · camera busy"
+                    return
+                }
+                camera.capturePhoto()
+                seriesLeft -= 1
+                remaining = seriesLeft > 0 ? interval : 0
+            }
         }
     }
 
@@ -578,6 +619,14 @@ struct ContentView: View {
                 Text(camera.manualControlsEnabled ? "\(Int(camera.manualFocusPosition * 100))%" : "Auto")
                     .monospacedDigit().foregroundStyle(accent)
             }
+            HStack {
+                Toggle("Peaking", isOn: $camera.peaking)
+                Spacer()
+                Text("Hold 3×").padding(12).camProGlass(Capsule())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in loupe = true }
+                        .onEnded { _ in loupe = false })
+                    .onDisappear { loupe = false }
+            }.font(.subheadline)
             CameraDial(value: Binding(get: { Double(camera.manualFocusPosition) },
                                       set: { camera.setManualFocusPosition(Float($0)) }),
                        limits: 0...1, label: "Focus", start: "flower", end: "mountain.2")
@@ -593,6 +642,16 @@ struct ContentView: View {
         let isUltraWide = !camera.isUsingFrontCamera && camera.captureMode == .photo && camera.photoLens == .ultraWide
 
         return CameraControlDetail(title: isUltraWide ? "Ultra Wide Zoom" : "Zoom", onClose: { closeActiveControl() }) {
+            if primes && !isUltraWide && !camera.isUsingFrontCamera && camera.captureMode == .photo {
+                HStack {
+                    ForEach([26, 28, 35, 50, 85], id: \.self) { mm in
+                        Button("\(mm)") { camera.setZoomFactor(CGFloat(mm) / 26) }
+                            .frame(width: 44, height: 44)
+                            .background(.white.opacity(abs(camera.zoomFactor * 26 - CGFloat(mm)) < 0.5 ? 0.3 : 0.06), in: Circle())
+                    }
+                    Text("mm").font(.caption)
+                }.font(.subheadline.monospacedDigit()).accessibilityLabel("Equivalent digital crops")
+            } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     ForEach(bounds, id: \.self) { preset in
@@ -605,7 +664,7 @@ struct ContentView: View {
                                 .font(.system(size: 11, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                                 .frame(minWidth: 42, minHeight: 30)
-                                .foregroundStyle(abs(camera.zoomFactor - preset) < 0.05 ? Color.white : Color.primary)
+                                .foregroundStyle(abs(camera.zoomFactor - preset) < 0.05 ? Color.black : Color.primary)
                                 .background(
                                     abs(camera.zoomFactor - preset) < 0.05
                                         ? CamProTheme.accent.opacity(0.85)
@@ -618,6 +677,7 @@ struct ContentView: View {
                 }
             }
 
+            }
             CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
                                       set: { camera.setZoomFactor(CGFloat($0)) }),
                        limits: Double(minZoom)...Double(maxZoom), label: "Zoom", start: "minus", end: "plus")
@@ -671,6 +731,13 @@ struct ContentView: View {
 
     private var exposureControlDetail: some View {
         CameraControlDetail(title: "Exposure", onClose: closeActiveControl) {
+            if camera.exposureSupported {
+                Toggle("Manual · flash off", isOn: Binding(get: { camera.customExposure },
+                    set: { camera.adjustExposure($0, initialize: true) })).font(.subheadline)
+            }
+            if camera.customExposure {
+                ExposureWheels(camera: camera)
+            } else {
             HStack {
                 Text(String(format: "%+.1f EV", camera.exposureBias)).monospacedDigit()
                 Spacer()
@@ -679,6 +746,7 @@ struct ContentView: View {
             CameraDial(value: Binding(get: { Double(camera.exposureBias) },
                                       set: { camera.setExposureBias(Float($0)) }),
                        limits: -2...2, label: "Exposure", start: "sun.min", end: "sun.max")
+            }
         }
     }
 
@@ -1508,6 +1576,7 @@ private struct CameraDial: View {
         .padding(.horizontal, 12)
         .background(.black.opacity(0.24), in: Capsule())
         .accessibilityElement(children: .ignore)
+        .sensoryFeedback(.selection, trigger: Int(fraction * 10))
         .accessibilityLabel(label)
         .accessibilityValue(String(format: "%.2f", value))
         .accessibilityAdjustableAction { direction in
@@ -1537,5 +1606,50 @@ private struct ExposureGraph: View {
         .padding(8).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
         .onReceive(camera.readings.receive(on: DispatchQueue.main)) { bins = $0 }
         .accessibilityLabel("Live sensor brightness histogram")
+    }
+}
+
+private struct ExposureWheels: View {
+    @ObservedObject var camera: CameraModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("ISO \(Int(camera.isoValue.rounded()))")
+            CameraDial(value: Binding(get: { log2(camera.isoValue) }, set: {
+                camera.isoValue = exp2($0)
+                camera.adjustExposure(true)
+            }), limits: log2(camera.sensitivity.lowerBound)...log2(camera.sensitivity.upperBound),
+            label: "ISO in stops", start: "minus", end: "plus")
+            Text("1/\(Int(camera.shutterRate.rounded())) s")
+            CameraDial(value: Binding(get: { log2(camera.shutterRate) }, set: {
+                camera.shutterRate = exp2($0)
+                camera.adjustExposure(true)
+            }), limits: log2(camera.rates.lowerBound)...log2(camera.rates.upperBound),
+            label: "Shutter speed in stops", start: "tortoise", end: "hare")
+        }.font(.caption.monospacedDigit())
+    }
+}
+
+private struct HorizonGuide: View {
+    @State private var motion = CMMotionManager()
+    @State private var tilt: Double?
+    var body: some View {
+        ZStack {
+            if let tilt {
+                Capsule().fill(.white.opacity(0.55)).frame(width: 132, height: 1)
+                Capsule().fill(.white).frame(width: 84, height: abs(tilt) < 0.018 ? 4 : 2)
+                    .rotationEffect(.radians(tilt))
+            }
+        }
+        .frame(width: 140, height: 80)
+        .shadow(radius: 2)
+        .onAppear {
+            guard motion.isDeviceMotionAvailable else { return }
+            motion.deviceMotionUpdateInterval = 0.1
+            motion.startDeviceMotionUpdates(to: .main) { sample, _ in
+                guard let g = sample?.gravity, abs(g.z) < 0.95 else { tilt = nil; return }
+                tilt = atan2(g.x, -g.y).remainder(dividingBy: .pi / 2)
+            }
+        }
+        .onDisappear { motion.stopDeviceMotionUpdates() }
     }
 }

@@ -118,6 +118,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     func setLive(_ enabled: Bool) {
+        if enabled && customExposure { adjustExposure(false) }
         selectPhotoPipeline(auto: false, live: enabled, effect: .off)
     }
 
@@ -187,6 +188,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var shotVertical = false
     private let visionQueue = DispatchQueue(label: "camera.faces", qos: .utility)
     private let analysisSlot = DispatchSemaphore(value: 1)
+    @Published var hideGrade = false
     @Published var peaking = false
     @Published var meter = false
     let readings = PassthroughSubject<[Int], Never>()
@@ -209,7 +211,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     var showsEffects: Bool {
-        !livePhotosEnabled && !comparing && (peaking || !styleAdjustment.isNeutral || cinematicLensEffect != .off)
+        !livePhotosEnabled && !comparing && (peaking || (!hideGrade && (!styleAdjustment.isNeutral || cinematicLensEffect != .off)))
     }
     private let guideOutput = AVCaptureVideoDataOutput()
     private let guideQueue = DispatchQueue(label: "camera.portrait-guides", qos: .userInitiated)
@@ -372,7 +374,9 @@ final class CameraModel: NSObject, ObservableObject {
         if !requestedRaw && photoOutput.maxPhotoQualityPrioritization == .quality {
             settings.photoQualityPrioritization = preferQuality && !liveRequested ? .quality : .balanced
         }
-        let requestedFlash = flashMode.captureMode
+        let locked = videoInput?.device.exposureMode == .custom
+        if locked { settings.photoQualityPrioritization = .speed }
+        let requestedFlash: AVCaptureDevice.FlashMode = locked ? .off : flashMode.captureMode
         if photoOutput.supportedFlashModes.contains(requestedFlash) {
             settings.flashMode = requestedFlash
             if requestedFlash == .on {
@@ -553,7 +557,7 @@ final class CameraModel: NSObject, ObservableObject {
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         device.focusMode = .continuousAutoFocus
                     }
-                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                    if device.exposureMode != .custom && device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
                     }
                 }
@@ -578,6 +582,51 @@ final class CameraModel: NSObject, ObservableObject {
                 device.unlockForConfiguration()
             } catch {
                 DispatchQueue.main.async { self.statusMessage = "Manual focus is unavailable" }
+            }
+        }
+    }
+
+    @Published private(set) var exposureSupported = false
+    @Published private(set) var customExposure = false
+    @Published var isoValue = 100.0
+    @Published var shutterRate = 125.0
+    @Published private(set) var sensitivity = 25.0...800.0
+    @Published private(set) var rates = 30.0...2000.0
+
+    func adjustExposure(_ manual: Bool, initialize: Bool = false) {
+        let iso = isoValue
+        let rate = shutterRate
+        sessionQueue.async { [weak self] in
+            guard let self, let d = self.videoInput?.device, !self.captureInFlight else { return }
+            do {
+                try d.lockForConfiguration()
+                defer { d.unlockForConfiguration() }
+                if manual {
+                    guard d.isExposureModeSupported(.custom), !self.liveRequested else { return }
+                    let f = d.activeFormat
+                    let low = max(4.0, 1 / f.maxExposureDuration.seconds)
+                    let high = min(8000.0, 1 / f.minExposureDuration.seconds)
+                    guard high > low, f.maxISO > f.minISO else { return }
+                    let value = min(f.maxISO, max(f.minISO, initialize ? d.iso : Float(iso)))
+                    let speed = min(high, max(low, initialize ? 1 / d.exposureDuration.seconds : rate))
+                    let t = CMTimeMakeWithSeconds(1 / speed, preferredTimescale: 1000000000)
+                    let duration = CMTimeMaximum(f.minExposureDuration, CMTimeMinimum(t, f.maxExposureDuration))
+                    d.setExposureModeCustom(duration: duration, iso: value, completionHandler: nil)
+                    if initialize {
+                        DispatchQueue.main.async {
+                            self.sensitivity = Double(f.minISO)...Double(f.maxISO)
+                            self.rates = low...high
+                            self.isoValue = Double(value)
+                            self.shutterRate = speed
+                            self.customExposure = true
+                        }
+                    }
+                } else if d.isExposureModeSupported(.continuousAutoExposure) {
+                    d.exposureMode = .continuousAutoExposure
+                    DispatchQueue.main.async { self.customExposure = false }
+                }
+            } catch {
+                DispatchQueue.main.async { self.statusMessage = "Exposure control unavailable" }
             }
         }
     }
@@ -726,7 +775,7 @@ final class CameraModel: NSObject, ObservableObject {
                     device.focusPointOfInterest = point
                     device.focusMode = .continuousAutoFocus
                 }
-                if device.isExposurePointOfInterestSupported {
+                if device.exposureMode != .custom && device.isExposurePointOfInterestSupported {
                     device.exposurePointOfInterest = point
                     device.exposureMode = .continuousAutoExposure
                 }
@@ -821,9 +870,11 @@ final class CameraModel: NSObject, ObservableObject {
             && activeCameraPosition == .back && photoOutput.availableRawPhotoPixelFormatTypes.contains {
                 AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
             }
+        let manualOK = !wantsLive && mode == .photo && videoInput?.device.isExposureModeSupported(.custom) == true
         let focusAvailable = videoInput?.device.isLockingFocusWithCustomLensPositionSupported == true
         DispatchQueue.main.async {
             self.manualFocusAvailable = focusAvailable
+            self.exposureSupported = manualOK
             self.depthCaptureAvailable = depth
             self.rawAvailable = canCaptureRaw
             if !canCaptureRaw { self.rawEnabled = false }
@@ -970,10 +1021,16 @@ final class CameraModel: NSObject, ObservableObject {
         }
         session.addInput(newInput)
         session.commitConfiguration()
+        if let old = oldInput?.device, old.exposureMode == .custom,
+           old.isExposureModeSupported(.continuousAutoExposure), (try? old.lockForConfiguration()) != nil {
+            old.exposureMode = .continuousAutoExposure
+            old.unlockForConfiguration()
+        }
         videoInput = newInput
         lastEye = nil
         DispatchQueue.main.async {
             self.manualControlsEnabled = false
+            self.customExposure = false
             self.exposureBias = camera.exposureTargetBias
         }
     }
@@ -1923,8 +1980,8 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
             let input = CIImage(cvPixelBuffer: buffer)
             let scale = min(1, (constrained ? 448 : 704) / max(input.extent.width, input.extent.height))
             let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let display = lensLook(small, effect: cinematicLensEffect, vertical: false, strength: lensStrength)
-            var result = styleImage(styleAdjustment, source: display)
+            let display = hideGrade ? small : lensLook(small, effect: cinematicLensEffect, vertical: false, strength: lensStrength)
+            var result = hideGrade ? small : styleImage(styleAdjustment, source: display)
             if peaking {
                 let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])
                     .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0, "inputContrast": 4])

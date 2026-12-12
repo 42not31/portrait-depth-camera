@@ -8,16 +8,18 @@
     <string>CamPro Beta</string>
     <key>CFBundleIdentifier</key>
     <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>NSMotionUsageDescription</key>
+    <string>Show the optional camera level while framing a photo.</string>
     <key>CFBundleName</key>
     <string>CamPro Beta</string>
     <key>CAMPRO_BUILD_NAME</key>
-    <string>Build 58</string>
+    <string>Build 59</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>CFBundleVersion</key>
-    <string>58</string>
+    <string>59</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSCameraUsageDescription</key>
