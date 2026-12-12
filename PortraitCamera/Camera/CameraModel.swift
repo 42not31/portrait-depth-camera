@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 import CoreImage
 import ImageIO
@@ -186,8 +187,29 @@ final class CameraModel: NSObject, ObservableObject {
     private var shotVertical = false
     private let visionQueue = DispatchQueue(label: "camera.faces", qos: .utility)
     private let analysisSlot = DispatchSemaphore(value: 1)
+    @Published var peaking = false
+    @Published var meter = false
+    let readings = PassthroughSubject<[Int], Never>()
+    private var lastMeter = -Double.infinity
+
+    private func measure(_ buffer: CVPixelBuffer) {
+        guard CVPixelBufferGetPlaneCount(buffer) > 0,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return }
+        let strideBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        var bins = [Int](repeating: 0, count: 64)
+        for y in stride(from: 0, to: CVPixelBufferGetHeightOfPlane(buffer, 0), by: 16) {
+            let line = base.advanced(by: y * strideBytes).assumingMemoryBound(to: UInt8.self)
+            for x in stride(from: 0, to: CVPixelBufferGetWidthOfPlane(buffer, 0), by: 16) {
+                bins[Int(line[x]) >> 2] += 1
+            }
+        }
+        readings.send(bins)
+    }
+
     var showsEffects: Bool {
-        !livePhotosEnabled && !comparing && (!styleAdjustment.isNeutral || cinematicLensEffect != .off)
+        !livePhotosEnabled && !comparing && (peaking || !styleAdjustment.isNeutral || cinematicLensEffect != .off)
     }
     private let guideOutput = AVCaptureVideoDataOutput()
     private let guideQueue = DispatchQueue(label: "camera.portrait-guides", qos: .userInitiated)
@@ -1890,13 +1912,25 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         let constrained = economical || thermal != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
         let interval = constrained ? 1.0 / 15 : 1.0 / 30
-        if showsEffects && now - lastPreview >= interval - 0.002 {
-            lastPreview = now
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        let tick = timestamp.isFinite ? timestamp : now
+        if meter && !livePhotosEnabled && now - lastMeter > (constrained ? 0.6 : 0.2) {
+            lastMeter = now
+            measure(buffer)
+        }
+        if showsEffects && (tick < lastPreview || tick - lastPreview >= interval - 0.002) {
+            lastPreview = tick
             let input = CIImage(cvPixelBuffer: buffer)
-            let scale = min(1, (constrained ? 480 : 800) / max(input.extent.width, input.extent.height))
+            let scale = min(1, (constrained ? 448 : 704) / max(input.extent.width, input.extent.height))
             let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             let display = lensLook(small, effect: cinematicLensEffect, vertical: false, strength: lensStrength)
-            effectDisplay.draw(styleImage(styleAdjustment, source: display))
+            var result = styleImage(styleAdjustment, source: display)
+            if peaking {
+                let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])
+                    .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0, "inputContrast": 4])
+                result = edges.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: small.extent)
+            }
+            effectDisplay.draw(result)
         }
         let eyes = eyeFocusEnabled && !manualControlsEnabled
         let warnings = portraitWarningsEnabled

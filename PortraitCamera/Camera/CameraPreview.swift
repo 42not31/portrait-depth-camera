@@ -199,7 +199,7 @@ final class EffectDisplay {
         let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let centered = resized.transformed(by: CGAffineTransform(
             translationX: target.midX - resized.extent.midX, y: target.midY - resized.extent.midY))
-        let frame = centered.cropped(to: target).oriented(.downMirrored)
+        let frame = centered.cropped(to: target)
         context.render(frame, to: drawable.texture, commandBuffer: command, bounds: target, colorSpace: colorSpace)
         command.present(drawable)
         command.addCompletedHandler { [slot] _ in slot.signal() }
@@ -215,7 +215,7 @@ struct EffectSurface: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let output, bounds.width > 0, bounds.height > 0 else { return }
-            let scale = min(2, 800 / max(bounds.width, bounds.height))
+            let scale = min(2, 704 / max(bounds.width, bounds.height))
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             output.frame = bounds

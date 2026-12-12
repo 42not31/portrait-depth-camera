@@ -5,7 +5,6 @@ struct SettingsView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
     @AppStorage("economicalPreview") private var economical = false
-    @AppStorage("cameraGold") private var gold = true
     @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
 
@@ -35,10 +34,6 @@ struct SettingsView: View {
             List {
                 Section("Appearance") {
                     Toggle("Minimal controls", isOn: $minimal)
-                    Picker("Accent", selection: $gold) {
-                        Text("Gold").tag(true)
-                        Text("Mint").tag(false)
-                    }
                 }
                 Section {
                     Toggle("Low power preview", isOn: $economical)
@@ -134,7 +129,7 @@ struct SettingsView: View {
             .onChange(of: settings.includeDepthData) { camera.includeDepthData = $0 }
             .onChange(of: settings.includePortraitMatte) { camera.includePortraitMatte = $0 }
         }
-        .tint(gold ? Color.yellow : .mint)
+        .tint(Color.white)
         .preferredColorScheme(.dark)
     }
 }

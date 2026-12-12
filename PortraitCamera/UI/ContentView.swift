@@ -1,3 +1,4 @@
+import Combine
 import AVFoundation
 import SwiftUI
 import UIKit
@@ -15,9 +16,9 @@ struct ContentView: View {
     @State private var showCaptureFeedback = false
     @State private var stylePage = 0
     @AppStorage("cameraMinimal") private var minimal = false
-    @AppStorage("cameraGold") private var gold = true
+    private var wide: Bool { camera.captureMode == .photo && camera.photoAspectRatio == .sixteenNine && !editing }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var accent: Color { gold ? .yellow : .mint }
+    private var accent: Color { .white }
     private var editing: Bool { activeMenuItem == .style }
 
     @State private var timerSeconds = 0
@@ -87,6 +88,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 8) {
             toolbar
+                .zIndex(2)
                 .frame(height: 48)
                 .padding(.horizontal, 12)
                 .disabled(camera.configuring || camera.isCapturing || remaining > 0)
@@ -105,15 +107,18 @@ struct ContentView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if isMenuOpen {
-                        controlMenu.transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                        controlMenu.padding(.bottom, wide ? 112 : 0).transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                     } else if activeMenuItem != nil && !editing {
-                        activeControlDetail.transition(.opacity.combined(with: .move(edge: .bottom)))
+                        activeControlDetail.padding(.bottom, wide ? 112 : 0).transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
                 }
                 .clipped()
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: activeMenuItem)
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: isMenuOpen)
+                .padding(.top, wide ? -56 : 0)
+                .padding(.bottom, wide ? -106 : 0)
             bottomControlSystem
+                .zIndex(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .disabled(camera.configuring || camera.isCapturing)
         }
@@ -249,6 +254,13 @@ struct ContentView: View {
                         }
                     }
                     .padding(12)
+                    .padding(.bottom, wide ? 110 : 0)
+                }
+                .overlay(alignment: .topLeading) {
+                    if camera.meter && !camera.livePhotosEnabled && !editing {
+                        ExposureGraph(camera: camera).padding(.leading, 12).padding(.top, wide ? 62 : 12)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .frame(
                     width: proxy.size.width,
@@ -295,9 +307,9 @@ struct ContentView: View {
                 if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
                 if camera.rawAvailable && !minimal {
                     Button { camera.rawEnabled.toggle() } label: {
-                        Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? accent : .white)
+                        Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? Color.black : .white)
                             .padding(.horizontal, 12).frame(height: 44)
-                    }.camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
+                    }.background(camera.rawEnabled ? Color.white : .clear, in: Capsule()).camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
                 }
                 Spacer()
                 if !minimal && camera.captureMode == .photo {
@@ -339,6 +351,8 @@ struct ContentView: View {
                 Text("3 seconds").tag(3)
                 Text("10 seconds").tag(10)
             }
+            Toggle("Histogram & highlights", isOn: $camera.meter).disabled(camera.livePhotosEnabled)
+            Toggle("Focus peaking", isOn: $camera.peaking).disabled(camera.livePhotosEnabled)
             Toggle("Low power preview", isOn: $economical)
             Toggle("Eye autofocus", isOn: $camera.eyeFocusEnabled)
             Toggle("Portrait warnings", isOn: $camera.portraitWarningsEnabled)
@@ -911,7 +925,7 @@ struct ContentView: View {
             ZStack {
                 if isSelected {
                     Capsule()
-                        .fill(Color.white.opacity(0.16))
+                        .fill(Color.white)
                         .overlay {
                             Capsule()
                                 .stroke(Color.white.opacity(0.46), lineWidth: 0.8)
@@ -923,7 +937,7 @@ struct ContentView: View {
                 Text(mode.title)
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .tracking(0.75)
-                    .foregroundStyle(isSelected ? accent : Color.white.opacity(0.68))
+                    .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
                     .contentTransition(.interpolate)
             }
             .frame(maxWidth: .infinity, minHeight: 34)
@@ -1323,7 +1337,7 @@ private struct PaletteSlider: View {
                 Capsule()
                     .fill(
                         LinearGradient(
-                            colors: [.indigo, .blue, .cyan, .green, .yellow, .orange, .pink],
+                            colors: [.black, .gray, .white],
                             startPoint: .leading,
                             endPoint: .trailing
                         )
@@ -1500,5 +1514,28 @@ private struct CameraDial: View {
             let step = direction == .increment ? span / 40 : -span / 40
             value = min(limits.upperBound, max(limits.lowerBound, value + step))
         }
+    }
+}
+
+private struct ExposureGraph: View {
+    let camera: CameraModel
+    @State private var bins: [Int] = []
+    var body: some View {
+        VStack(spacing: 4) {
+            Canvas { context, size in
+                let peak = CGFloat(max(1, bins.max() ?? 0))
+                for (index, count) in bins.enumerated() {
+                    let h = size.height * sqrt(CGFloat(count) / peak)
+                    let rect = CGRect(x: CGFloat(index) * 1.5, y: size.height - h, width: 1.5, height: h)
+                    context.fill(Path(rect), with: .color(.white))
+                }
+            }.frame(width: 96, height: 36)
+            if (bins.last ?? 0) * 100 > bins.reduce(0, +) {
+                Label("Highlights", systemImage: "exclamationmark.triangle").font(.caption2.bold())
+            }
+        }
+        .padding(8).background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 14))
+        .onReceive(camera.readings.receive(on: DispatchQueue.main)) { bins = $0 }
+        .accessibilityLabel("Live sensor brightness histogram")
     }
 }
