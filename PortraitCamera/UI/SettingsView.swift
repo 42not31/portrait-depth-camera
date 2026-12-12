@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
+    @AppStorage("economicalPreview") private var economical = false
     @AppStorage("cameraGold") private var gold = true
     @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
@@ -40,6 +41,7 @@ struct SettingsView: View {
                     }
                 }
                 Section {
+                    Toggle("Low power preview", isOn: $economical)
                     Toggle("Prioritize quality over speed", isOn: $camera.preferQuality)
                     Toggle("Editable Live Photo styles", isOn: $camera.styleLiveMotion)
                 } header: {
@@ -104,7 +106,7 @@ struct SettingsView: View {
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 56"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 57"
                     )
                 } header: {
                     Text("ABOUT")

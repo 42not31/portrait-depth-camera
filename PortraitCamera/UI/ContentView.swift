@@ -20,8 +20,11 @@ struct ContentView: View {
     private var accent: Color { gold ? .yellow : .mint }
     private var editing: Bool { activeMenuItem == .style }
 
-    private let previewVerticalOffset: CGFloat = 8
-    private let previewLowerBoundaryOffset: CGFloat = 16
+    @State private var timerSeconds = 0
+    @State private var remaining = 0
+    @State private var countdown: Task<Void, Never>?
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("economicalPreview") private var economical = false
     @State private var displayedCaptureMode: CaptureMode = .portrait
     @Namespace private var modeSelectionNamespace
 
@@ -48,14 +51,7 @@ struct ContentView: View {
 
     private var previewAspectRatio: CGFloat {
         guard camera.captureMode == .photo else { return 3.0 / 4.0 }
-        switch camera.photoAspectRatio {
-        case .fourThree: return 3.0 / 4.0
-        case .sixteenNine: return 9.0 / 16.0
-        }
-    }
-
-    private var usesTallPhotoPreview: Bool {
-        camera.captureMode == .photo && camera.photoAspectRatio == .sixteenNine
+        return 1 / camera.photoAspectRatio.value
     }
 
     private var previewLayoutKey: String {
@@ -85,30 +81,47 @@ struct ContentView: View {
 
     private var isFocusSupported: Bool {
         !camera.isUsingFrontCamera && camera.captureMode == .photo && camera.photoLens == .wide
+            && camera.manualFocusAvailable
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        VStack(spacing: 8) {
+            toolbar
+                .frame(height: 48)
+                .padding(.horizontal, 12)
+                .disabled(camera.configuring || camera.isCapturing || remaining > 0)
             previewSurface
-                .zIndex(0)
-
-            if isMenuOpen {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissMenu() }
-                    .zIndex(1)
-            }
+                .overlay {
+                    if remaining > 0 {
+                        Text("\(remaining)").font(.system(size: 66, weight: .medium, design: .rounded))
+                            .monospacedDigit().contentTransition(.numericText(countsDown: true))
+                            .shadow(radius: 8).allowsHitTesting(false)
+                    }
+                }
+                .overlay {
+                    if isMenuOpen || (!editing && activeMenuItem != nil) {
+                        Color.black.opacity(0.08).contentShape(Rectangle()).onTapGesture { dismissMenu() }
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if isMenuOpen {
+                        controlMenu.transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                    } else if activeMenuItem != nil && !editing {
+                        activeControlDetail.transition(.opacity.combined(with: .move(edge: .bottom)))
+                    }
+                }
+                .clipped()
+                .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: activeMenuItem)
+                .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: isMenuOpen)
+            bottomControlSystem
+                .fixedSize(horizontal: false, vertical: true)
+                .disabled(camera.configuring || camera.isCapturing)
         }
+        .padding(.vertical, 4)
+        .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(accent)
-        .overlay(alignment: .bottom) {
-            bottomControlSystem
-                .disabled(camera.configuring || camera.isCapturing)
-                .safeAreaPadding(.bottom, 2)
-                .zIndex(2)
-        }
+        .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
         .overlay {
             if camera.permissionDenied {
                 permissionCard
@@ -124,7 +137,19 @@ struct ContentView: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: camera.isCapturing) { _, active in active }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: editing)
+        .onChange(of: economical, initial: true) { _, value in camera.economical = value }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { cancelTimer(); camera.comparing = false }
+        }
+        .onChange(of: showSettings) { _, shown in
+            camera.settingsVisible = shown
+            if shown { cancelTimer(); camera.stop() } else if scenePhase == .active { camera.start() }
+        }
         .task {
+            camera.includeApplePhotoMetadata = settings.includeApplePhotoMetadata
+            camera.includeDepthData = settings.includeDepthData
+            camera.includePortraitMatte = settings.includePortraitMatte
+            camera.includeSemanticMattes = settings.includeSemanticMattes
             camera.setFrontCameraMirroring(settings.mirrorFrontCamera)
             camera.start()
         }
@@ -132,6 +157,7 @@ struct ContentView: View {
             camera.setFrontCameraMirroring(enabled)
         }
         .onChange(of: camera.captureMode) { mode in
+            dismissMenu()
             withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
                 displayedCaptureMode = mode
             }
@@ -151,6 +177,7 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = enabled
         }
         .onDisappear {
+            cancelTimer()
             UIApplication.shared.isIdleTimerDisabled = false
             camera.stop()
         }
@@ -161,21 +188,7 @@ struct ContentView: View {
 
     private var previewSurface: some View {
         GeometryReader { proxy in
-            // The final marked Apple comparison keeps each ratio-specific canvas intact,
-            // then lowers the complete live preview slightly as one visual frame.
-            let bottomSafeArea = max(proxy.safeAreaInsets.bottom, 20)
-            let immediateCaptureRowHeight: CGFloat = 112
-            let finalNavigationHeight: CGFloat = 58 + bottomSafeArea
-            let fourThreeCanvasHeight = max(
-                proxy.size.height - immediateCaptureRowHeight - finalNavigationHeight
-                    + previewLowerBoundaryOffset,
-                1
-            )
-            let tallCanvasHeight = max(
-                proxy.size.height - finalNavigationHeight + previewLowerBoundaryOffset,
-                1
-            )
-            let availableHeight = editing ? max(1, proxy.size.height - 282) : (usesTallPhotoPreview ? tallCanvasHeight : fourThreeCanvasHeight)
+            let availableHeight = max(1, proxy.size.height)
             let previewHeight = min(availableHeight, proxy.size.width / previewAspectRatio)
             let previewWidth = min(proxy.size.width, previewHeight * previewAspectRatio)
 
@@ -201,13 +214,12 @@ struct ContentView: View {
                 .frame(width: previewWidth, height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .overlay {
-                    if let frame = camera.styledPreview, !camera.styleAdjustment.isNeutral || camera.cinematicLensEffect == .anamorphic {
-                        Image(decorative: frame, scale: 1)
-                            .resizable().scaledToFill()
+                    if camera.showsEffects {
+                        EffectSurface(display: camera.effectDisplay)
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
                             .scaleEffect(max(1, camera.zoomFactor / max(1, camera.deviceZoomFactor)))
                             .frame(width: previewWidth, height: previewHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 28))
+                            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                             .allowsHitTesting(false)
                     }
                     if dualCropGuides {
@@ -222,42 +234,6 @@ struct ContentView: View {
                             .position(focusPoint)
                     }
                         }
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 8) {
-                        if editing {
-                            Button { closeActiveControl() } label: {
-                                Image(systemName: "checkmark").frame(width: 44, height: 44)
-                            }.camProGlass(Circle()).accessibilityLabel("Done")
-                            Spacer()
-                            Button { camera.resetStyleAdjustment() } label: {
-                                Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
-                            }.camProGlass(Circle()).accessibilityLabel("Reset styles")
-                        } else {
-                            guideMenu
-                            if camera.rawAvailable && !minimal {
-                                Button { camera.rawEnabled.toggle() } label: {
-                                    Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? accent : .white)
-                                        .padding(.horizontal, 12).frame(height: 44)
-                                }.camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
-                            }
-                            Spacer()
-                            if !minimal && camera.captureMode == .photo {
-                                Button { camera.setLive(!camera.livePhotosEnabled) } label: {
-                                    Image(systemName: camera.livePhotosEnabled ? "livephoto" : "livephoto.slash")
-                                        .foregroundStyle(camera.livePhotosEnabled ? accent : .white)
-                                        .frame(width: 44, height: 44)
-                                }.camProGlass(Circle()).accessibilityLabel("Live Photo")
-                            }
-                            if !camera.livePhotosEnabled {
-                                Button { performMenuAction(.style) } label: {
-                                    Image(systemName: "swatchpalette").frame(width: 44, height: 44)
-                                }.camProGlass(Circle()).accessibilityLabel("Styles")
-                            }
-                        }
-                    }
-                    .disabled(camera.isCapturing || camera.configuring)
-                    .padding(12)
-                }
                 .overlay(alignment: .bottom) {
                     VStack {
                         if camera.configuring {
@@ -277,14 +253,66 @@ struct ContentView: View {
                 .frame(
                     width: proxy.size.width,
                     height: availableHeight,
-                    alignment: .bottom
+                    alignment: .center
                 )
-                .offset(y: previewVerticalOffset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .animation(.easeInOut(duration: 0.25), value: previewLayoutKey)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .contentShape(Rectangle())
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 8) {
+            if editing {
+                Button { closeActiveControl() } label: {
+                    Image(systemName: "checkmark").frame(width: 44, height: 44)
+                }.camProGlass(Circle()).accessibilityLabel("Done")
+                Spacer()
+                Text("Styles").font(.headline)
+                Spacer()
+                Image(systemName: "rectangle.on.rectangle").frame(width: 44, height: 44)
+                    .camProGlass(Circle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in camera.comparing = true }
+                        .onEnded { _ in camera.comparing = false })
+                    .accessibilityLabel("Hold for original")
+                Button { camera.resetStyleAdjustment() } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                }.camProGlass(Circle()).accessibilityLabel("Reset styles")
+            } else {
+                guideMenu
+                if camera.captureMode == .photo && !camera.livePhotosEnabled {
+                    Menu {
+                        ForEach(PhotoAspectRatio.allCases) { ratio in
+                            Button(ratio.title) { camera.setPhotoAspectRatio(ratio) }
+                        }
+                    } label: {
+                        Text(camera.photoAspectRatio.title).font(.subheadline.weight(.semibold))
+                            .frame(minWidth: 48, minHeight: 44)
+                    }.accessibilityLabel("Aspect ratio")
+                }
+                if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
+                if camera.rawAvailable && !minimal {
+                    Button { camera.rawEnabled.toggle() } label: {
+                        Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? accent : .white)
+                            .padding(.horizontal, 12).frame(height: 44)
+                    }.camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
+                }
+                Spacer()
+                if !minimal && camera.captureMode == .photo {
+                    Button { camera.setLive(!camera.livePhotosEnabled) } label: {
+                        Image(systemName: camera.livePhotosEnabled ? "livephoto" : "livephoto.slash")
+                            .foregroundStyle(camera.livePhotosEnabled ? accent : .white)
+                            .frame(width: 44, height: 44)
+                    }.camProGlass(Circle()).accessibilityLabel("Live Photo")
+                }
+                if !camera.livePhotosEnabled {
+                    Button { performMenuAction(.style) } label: {
+                        Image(systemName: "swatchpalette").frame(width: 44, height: 44)
+                    }.camProGlass(Circle()).accessibilityLabel("Styles")
+                }
+            }
         }
     }
 
@@ -294,7 +322,7 @@ struct ContentView: View {
         if camera.livePhotosEnabled { return camera.liveFramingAvailable ? "LIVE" : "LIVE UNAVAILABLE" }
         if camera.autoPortrait { return camera.depthCaptureAvailable && camera.includeDepthData ? "AUTO DEPTH" : "DEPTH UNAVAILABLE" }
         if camera.cinematicLensEffect != .off {
-            return camera.depthCaptureAvailable && camera.includeDepthData ? camera.cinematicLensEffect.rawValue.uppercased() : "DEPTH UNAVAILABLE"
+            return camera.cinematicLensEffect.rawValue.uppercased() + (camera.depthCaptureAvailable && camera.includeDepthData ? "" : " · LOOK ONLY")
         }
         return nil
     }
@@ -306,6 +334,12 @@ struct ContentView: View {
                 Toggle("Automatic portraits", isOn: Binding(get: { camera.autoPortrait }, set: camera.setAutoPortrait))
                 Toggle("Live Photo", isOn: Binding(get: { camera.livePhotosEnabled }, set: camera.setLive))
             }
+            Picker("Self-timer", selection: $timerSeconds) {
+                Text("Off").tag(0)
+                Text("3 seconds").tag(3)
+                Text("10 seconds").tag(10)
+            }
+            Toggle("Low power preview", isOn: $economical)
             Toggle("Eye autofocus", isOn: $camera.eyeFocusEnabled)
             Toggle("Portrait warnings", isOn: $camera.portraitWarningsEnabled)
             Toggle("Dual crop guides", isOn: $dualCropGuides)
@@ -326,27 +360,22 @@ struct ContentView: View {
             styleControlDetail.transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
             VStack(spacing: 4) {
-                modePicker
-                HStack {
-                    latestPhotoButton
+                modePicker.disabled(remaining > 0)
+                HStack(spacing: 0) {
+                    latestPhotoButton.disabled(remaining > 0)
                     Spacer()
-                    zoomButton.disabled(camera.livePhotosEnabled)
+                    zoomButton.disabled(camera.livePhotosEnabled || remaining > 0)
                     Spacer()
                     shutterButton
                     Spacer()
-                    menuButton
+                    menuButton.disabled(remaining > 0)
                     Spacer()
-                    rotateCameraButton
+                    rotateCameraButton.disabled(remaining > 0)
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 92)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 34))
                 .padding(.horizontal, 8)
-                .overlay(alignment: .bottomTrailing) {
-                    if activeMenuItem != nil && activeMenuItem != .zoom && !isMenuOpen {
-                        activeControlDetail.padding(.trailing, 12).offset(y: -100)
-                    }
-                }
             }
             .padding(.bottom, 6)
         }
@@ -386,19 +415,32 @@ struct ContentView: View {
                 .camProGlass(Circle())
         }
         .buttonStyle(CameraPressStyle())
-        .overlay(alignment: .bottomLeading) {
-            if activeMenuItem == .zoom {
-                zoomControlDetail
-                    .offset(x: -55, y: -62)
-                    .transition(.scale(scale: 0.95, anchor: .bottomLeading).combined(with: .opacity))
-            }
-        }
-        .animation(.snappy(duration: 0.24, extraBounce: 0), value: activeMenuItem)
         .accessibilityLabel("Zoom \(zoomTitle); tap to change")
     }
 
+    private func cancelTimer() {
+        countdown?.cancel()
+        countdown = nil
+        remaining = 0
+    }
+
+    private func shoot() {
+        if remaining > 0 { cancelTimer(); return }
+        dismissMenu()
+        guard timerSeconds > 0 else { camera.capturePhoto(); return }
+        remaining = timerSeconds
+        countdown = Task { @MainActor in
+            while remaining > 0 {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled else { return }
+                withAnimation(.snappy) { remaining -= 1 }
+            }
+            if scenePhase == .active { camera.capturePhoto() }
+        }
+    }
+
     private var shutterButton: some View {
-        Button { camera.capturePhoto() } label: {
+        Button(action: shoot) { {
             ZStack {
                 Circle()
                     .fill(.clear)
@@ -416,7 +458,8 @@ struct ContentView: View {
         .overlay { if camera.isCapturing || camera.saveQueueFull { ProgressView().tint(.black) } }
         .scaleEffect(camera.isCapturing ? 0.92 : 1)
         .animation(.snappy(duration: 0.18), value: camera.isCapturing)
-        .accessibilityLabel("Shutter")
+        .overlay { if remaining > 0 { Image(systemName: "xmark").foregroundStyle(.black).allowsHitTesting(false) } }
+        .accessibilityLabel(remaining > 0 ? "Cancel timer" : "Shutter")
     }
 
     private var menuButton: some View {
@@ -434,25 +477,16 @@ struct ContentView: View {
             Image(systemName: isMenuOpen ? "xmark" : "line.3.horizontal")
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color.white)
-                .frame(width: 50, height: 50)
+                .frame(width: 48, height: 48)
                 .contentShape(Circle())
                 .camProGlass(Circle())
         }
         .buttonStyle(CameraPressStyle())
-        .overlay(alignment: .bottomTrailing) {
-            if isMenuOpen {
-                controlMenu
-                    .offset(y: -62)
-                    .transition(.scale(scale: 0.94, anchor: .bottomTrailing).combined(with: .opacity))
-            }
-        }
-        .animation(.snappy(duration: 0.24, extraBounce: 0), value: isMenuOpen)
-        .animation(.snappy(duration: 0.24, extraBounce: 0), value: activeMenuItem)
         .accessibilityLabel(isMenuOpen ? "Close camera menu" : "Open camera menu")
     }
 
     private var controlMenu: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 5) {
             if settings.menuDisplayStyle == .iconsAndText {
                 HStack(spacing: 8) {
                     Image(systemName: camera.captureMode == .photo ? "camera" : "camera.aperture")
@@ -480,7 +514,7 @@ struct ContentView: View {
                     )
                 }
                 .buttonStyle(CameraPressStyle())
-                .frame(maxWidth: .infinity, minHeight: 36)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .contentShape(Rectangle())
                 .accessibilityLabel(item.accessibilityLabel)
             }
@@ -523,33 +557,18 @@ struct ContentView: View {
     }
 
     private var focusControlDetail: some View {
-        CameraControlDetail(title: "Focus", onClose: { closeActiveControl() }) {
-            if isFocusSupported {
-                HStack(spacing: 10) {
-                    stateButton(title: camera.manualControlsEnabled ? "LOCK" : "AUTO") {
-                        camera.setManualControlsEnabled(!camera.manualControlsEnabled)
-                    }
-                    Spacer(minLength: 0)
-                    Text("\(Int(camera.manualFocusPosition * 100))")
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                }
-                Slider(
-                    value: Binding(
-                        get: { Double(camera.manualFocusPosition) },
-                        set: { camera.setManualFocusPosition(Float($0)) }
-                    ),
-                    in: 0...1
-                )
-                .tint(accent)
-                .disabled(!camera.manualControlsEnabled)
-                .opacity(camera.manualControlsEnabled ? 1 : 0.45)
-            } else {
-                Text("Focus lock is available with the 1× rear lens.")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(0.62))
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        CameraControlDetail(title: "Focus", onClose: closeActiveControl) {
+            HStack {
+                Toggle("Manual focus", isOn: Binding(get: { camera.manualControlsEnabled },
+                    set: camera.setManualControlsEnabled)).font(.subheadline)
+                Text(camera.manualControlsEnabled ? "\(Int(camera.manualFocusPosition * 100))%" : "Auto")
+                    .monospacedDigit().foregroundStyle(accent)
             }
+            CameraDial(value: Binding(get: { Double(camera.manualFocusPosition) },
+                                      set: { camera.setManualFocusPosition(Float($0)) }),
+                       limits: 0...1, label: "Focus", start: "flower", end: "mountain.2")
+                .disabled(!camera.manualControlsEnabled)
+                .opacity(camera.manualControlsEnabled ? 1 : 0.4)
         }
     }
 
@@ -585,22 +604,9 @@ struct ContentView: View {
                 }
             }
 
-            HStack(spacing: 9) {
-                Text(formattedZoom(minZoom))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                Slider(
-                    value: Binding(
-                        get: { Double(min(max(camera.zoomFactor, minZoom), maxZoom)) },
-                        set: { camera.setZoomFactor(CGFloat($0)) }
-                    ),
-                    in: minZoom...maxZoom
-                )
-                .tint(accent)
-                Text(zoomTitle)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .frame(width: 34, alignment: .trailing)
-            }
+            CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
+                                      set: { camera.setZoomFactor(CGFloat($0)) }),
+                       limits: Double(minZoom)...Double(maxZoom), label: "Zoom", start: "minus", end: "plus")
             if isUltraWide {
                 Text("Manual crop for the rear Ultra Wide lens")
                     .font(.system(size: 11, weight: .medium))
@@ -650,26 +656,15 @@ struct ContentView: View {
     }
 
     private var exposureControlDetail: some View {
-        CameraControlDetail(title: "Exposure", onClose: { closeActiveControl() }) {
-            HStack(spacing: 10) {
-                stateButton(title: camera.manualControlsEnabled ? "LOCK" : "AUTO") {
-                    camera.setManualControlsEnabled(!camera.manualControlsEnabled)
-                }
-                Spacer(minLength: 0)
-                Text(String(format: "%+.1f", camera.exposureBias))
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
+        CameraControlDetail(title: "Exposure", onClose: closeActiveControl) {
+            HStack {
+                Text(String(format: "%+.1f EV", camera.exposureBias)).monospacedDigit()
+                Spacer()
+                Button("Reset") { camera.setExposureBias(0) }.frame(minHeight: 44)
             }
-            Slider(
-                value: Binding(
-                    get: { Double(camera.exposureBias) },
-                    set: { camera.setExposureBias(Float($0)) }
-                ),
-                in: -2...2
-            )
-            .tint(accent)
-            .disabled(!camera.manualControlsEnabled)
-            .opacity(camera.manualControlsEnabled ? 1 : 0.45)
+            CameraDial(value: Binding(get: { Double(camera.exposureBias) },
+                                      set: { camera.setExposureBias(Float($0)) }),
+                       limits: -2...2, label: "Exposure", start: "sun.min", end: "sun.max")
         }
     }
 
@@ -730,10 +725,8 @@ struct ContentView: View {
     }
 
     private var cinematicControlDetail: some View {
-        CameraControlDetail(title: "Cinematic Lens", width: 300, onClose: { closeActiveControl() }) {
-            Text("DEPTH-BASED BLUR PRESETS")
-                .font(.system(size: 9, weight: .bold, design: .rounded))
-                .foregroundStyle(Color.primary.opacity(0.62))
+        CameraControlDetail(title: "Cinematic Lens", width: 332, onClose: { closeActiveControl() }) {
+
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
@@ -748,7 +741,11 @@ struct ContentView: View {
                 }
             }
 
-            Text(camera.cinematicLensEffect.detail + ". Uses the camera’s depth map, not a colour filter.")
+            if camera.cinematicLensEffect != .off {
+                CameraDial(value: $camera.lensStrength, limits: 0.1...1, label: "Lens strength",
+                           start: "circle", end: "circle.fill")
+            }
+            Text(camera.cinematicLensEffect.detail)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Color.primary.opacity(0.62))
         }
@@ -802,7 +799,7 @@ struct ContentView: View {
         case .flash:
             return camera.photoFlashMode.title
         case .exposure:
-            return camera.manualControlsEnabled ? String(format: "%+.1f", camera.exposureBias) : "AUTO"
+            return String(format: "%+.1f EV", camera.exposureBias)
         case .style:
             return camera.styleAdjustment.isNeutral ? "OFF" : "ON"
         case .cinematic:
@@ -826,7 +823,6 @@ struct ContentView: View {
                 activeMenuItem = item
             }
         case .exposure:
-            if !camera.manualControlsEnabled { camera.setManualControlsEnabled(true) }
             withAnimation(.easeOut(duration: 0.18)) {
                 isMenuOpen = false
                 activeMenuItem = item
@@ -866,6 +862,7 @@ struct ContentView: View {
     private func closeActiveControl() {
         withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
             activeMenuItem = nil
+            camera.comparing = false
         }
     }
 
@@ -1064,7 +1061,7 @@ private struct CameraMenuRow: View {
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 8)
-                .frame(width: displayStyle == .iconsOnly ? 42 : 192, height: 36)
+                .frame(width: displayStyle == .iconsOnly ? 44 : 192, height: 44)
         .background {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(isSelected ? CamProTheme.accent.opacity(0.22) : Color.white.opacity(0.07))
@@ -1194,7 +1191,7 @@ private struct PhotoStylePresetPicker: View {
                                 .lineLimit(1)
                         }
                         .frame(width: 54, height: 54)
-                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .foregroundStyle(isSelected ? Color.black : Color.primary)
                         .background(
                             isSelected ? CamProTheme.accent.opacity(0.78) : Color.white.opacity(0.09),
                             in: RoundedRectangle(cornerRadius: 15, style: .continuous)
@@ -1278,17 +1275,27 @@ private struct CinematicLensPresetButton: View {
     let isSelected: Bool
     let action: () -> Void
 
+    var symbol: String {
+        switch effect {
+        case .off: return "circle.slash"
+        case .classic: return "camera.aperture"
+        case .portrait: return "person.crop.circle"
+        case .anamorphic: return "rectangle.ratio.16.to.9"
+        case .dream: return "sparkles"
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(spacing: 5) {
-                Image(systemName: effect == .off ? "circle" : "circle.hexagongrid.fill")
+                Image(systemName: symbol)
                     .font(.system(size: 16, weight: .medium))
                 Text(effect.rawValue)
                     .font(.system(size: 10, weight: .bold, design: .rounded))
                     .lineLimit(1)
             }
-            .foregroundStyle(isSelected ? Color.white : Color.primary)
-            .frame(width: 62, height: 58)
+            .foregroundStyle(isSelected ? Color.black : Color.primary)
+            .frame(width: effect == .anamorphic ? 88 : 62, height: 58)
             .background(
                 isSelected ? CamProTheme.accent.opacity(0.74) : Color.white.opacity(0.08),
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -1356,7 +1363,7 @@ private struct PaletteSlider: View {
 
 private struct CameraControlDetail<Content: View>: View {
     let title: String
-    var width: CGFloat = 240
+    var width: CGFloat = 332
     let onClose: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -1364,22 +1371,24 @@ private struct CameraControlDetail<Content: View>: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(title)
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(Color.primary.opacity(0.72))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
                 Spacer()
                 Button(action: onClose) {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .bold))
-                        .frame(width: 22, height: 22)
+                        .frame(width: 44, height: 44)
                         .camProGlass(Circle())
                 }
                 .buttonStyle(CameraPressStyle())
-                .accessibilityLabel("Return to camera menu")
+                .accessibilityLabel("Close controls")
             }
             content()
         }
-        .padding(10)
-        .frame(width: width)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+        .padding(.top, 4)
+        .frame(maxWidth: width)
         .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .camProGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
@@ -1441,5 +1450,55 @@ private struct CropGuides: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// An absolute scale with the same touch area and adjustment steps for every camera control.
+private struct CameraDial: View {
+    @Binding var value: Double
+    let limits: ClosedRange<Double>
+    let label: String
+    let start: String
+    let end: String
+
+    private var span: Double { limits.upperBound - limits.lowerBound }
+    private var fraction: Double { min(1, max(0, (value - limits.lowerBound) / span)) }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: start).frame(width: 20)
+            GeometryReader { proxy in
+                let travel = max(1, proxy.size.width - 12)
+                Canvas { context, size in
+                    for index in 0...40 {
+                        let height: CGFloat = index.isMultiple(of: 5) ? 19 : 9
+                        let x = 6 + travel * CGFloat(index) / 40
+                        let rect = CGRect(x: x - 0.75, y: (size.height-height)/2, width: 1.5, height: height)
+                        context.fill(Path(roundedRect: rect, cornerRadius: 0.75),
+                                     with: .color(.white.opacity(index.isMultiple(of: 5) ? 0.7 : 0.32)))
+                    }
+                    let indicator = CGRect(x: 4 + travel * fraction, y: 6, width: 4, height: size.height-12)
+                    context.fill(Path(roundedRect: indicator, cornerRadius: 2), with: .color(CamProTheme.accent))
+                }
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                    let ratio = min(1, max(0, (drag.location.x - 6) / travel))
+                    let next = limits.lowerBound + span * Double(ratio)
+                    if abs(next - value) > span / 500 || ratio == 0 || ratio == 1 { value = next }
+                })
+            }
+            Image(systemName: end).frame(width: 20)
+        }
+        .font(.system(size: 14, weight: .medium))
+        .frame(height: 48)
+        .padding(.horizontal, 12)
+        .background(.black.opacity(0.24), in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(String(format: "%.2f", value))
+        .accessibilityAdjustableAction { direction in
+            let step = direction == .increment ? span / 40 : -span / 40
+            value = min(limits.upperBound, max(limits.lowerBound, value + step))
+        }
     }
 }

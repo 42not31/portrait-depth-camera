@@ -11,13 +11,13 @@
     <key>CFBundleName</key>
     <string>CamPro Beta</string>
     <key>CAMPRO_BUILD_NAME</key>
-    <string>Build 56</string>
+    <string>Build 57</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>CFBundleVersion</key>
-    <string>56</string>
+    <string>57</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSCameraUsageDescription</key>

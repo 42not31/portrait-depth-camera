@@ -163,3 +163,75 @@ final class PreviewView: UIView {
         }
     }
 }
+
+import Metal
+import CoreImage
+
+// The capture queue owns rendering. Only geometry changes cross the SwiftUI boundary.
+final class EffectDisplay {
+    let layer = CAMetalLayer()
+    private let queue: MTLCommandQueue?
+    private let context: CIContext?
+    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private let slot = DispatchSemaphore(value: 1)
+
+    init() {
+        let device = MTLCreateSystemDefaultDevice()
+        queue = device?.makeCommandQueue()
+        context = queue.map { CIContext(mtlCommandQueue: $0, options: [.cacheIntermediates: false]) }
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm
+        layer.framebufferOnly = false
+        layer.isOpaque = false
+        layer.colorspace = colorSpace
+        layer.maximumDrawableCount = 2
+        layer.allowsNextDrawableTimeout = true
+    }
+
+    func draw(_ input: CIImage) {
+        guard let context, let queue, slot.wait(timeout: .now()) == .success else { return }
+        guard let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
+            slot.signal()
+            return
+        }
+        let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
+        let scale = max(target.width / input.extent.width, target.height / input.extent.height)
+        let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let centered = resized.transformed(by: CGAffineTransform(
+            translationX: target.midX - resized.extent.midX, y: target.midY - resized.extent.midY))
+        let frame = centered.cropped(to: target).oriented(.downMirrored)
+        context.render(frame, to: drawable.texture, commandBuffer: command, bounds: target, colorSpace: colorSpace)
+        command.present(drawable)
+        command.addCompletedHandler { [slot] _ in slot.signal() }
+        command.commit()
+    }
+}
+
+struct EffectSurface: UIViewRepresentable {
+    let display: EffectDisplay
+
+    final class Surface: UIView {
+        var output: CAMetalLayer?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let output, bounds.width > 0, bounds.height > 0 else { return }
+            let scale = min(2, 800 / max(bounds.width, bounds.height))
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            output.frame = bounds
+            output.drawableSize = CGSize(width: (bounds.width * scale).rounded(),
+                                         height: (bounds.height * scale).rounded())
+            CATransaction.commit()
+        }
+    }
+
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        view.isOpaque = false
+        view.output = display.layer
+        view.layer.addSublayer(display.layer)
+        return view
+    }
+
+    func updateUIView(_ view: Surface, context: Context) {}
+}

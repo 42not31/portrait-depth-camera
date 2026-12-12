@@ -57,6 +57,7 @@ enum PhotoFlashMode: String, CaseIterable, Identifiable {
 enum PhotoAspectRatio: String, CaseIterable, Identifiable {
     case fourThree
     case sixteenNine
+    case scope
 
     var id: String { rawValue }
 
@@ -64,6 +65,7 @@ enum PhotoAspectRatio: String, CaseIterable, Identifiable {
         switch self {
         case .fourThree: return "4:3"
         case .sixteenNine: return "9:16"
+        case .scope: return "2.39:1"
         }
     }
 
@@ -73,6 +75,7 @@ enum PhotoAspectRatio: String, CaseIterable, Identifiable {
         // The sensor image is landscape before its EXIF orientation is applied.
         // A 16:9 raw crop displays upright as 9:16 for portrait-oriented captures.
         case .sixteenNine: return 16.0 / 9.0
+        case .scope: return 2.39
         }
     }
 }
