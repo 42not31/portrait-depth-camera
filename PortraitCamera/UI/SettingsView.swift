@@ -84,9 +84,9 @@ struct SettingsView: View {
                         camera.resetStyleAdjustment()
                     }
                 } header: {
-                    Text("PHOTOGRAPHIC STYLE PACKAGE")
+                    Text("PALETTE")
                 } footer: {
-                    Text("Adjust these values before taking a photo. The app writes the selected look into the saved HEIF image.")
+                    Text("Styles and LUTs affect the processed image. RAW keeps the full sensor frame.")
                 }
 
                 Section {
@@ -104,7 +104,7 @@ struct SettingsView: View {
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 54"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 56"
                     )
                 } header: {
                     Text("ABOUT")
@@ -132,7 +132,8 @@ struct SettingsView: View {
             .onChange(of: settings.includeDepthData) { camera.includeDepthData = $0 }
             .onChange(of: settings.includePortraitMatte) { camera.includePortraitMatte = $0 }
         }
-        .tint(CamProTheme.accent)
+        .tint(gold ? Color.yellow : .mint)
+        .preferredColorScheme(.dark)
     }
 }
 

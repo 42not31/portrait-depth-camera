@@ -13,7 +13,7 @@ struct ContentView: View {
     @State private var isMenuOpen = false
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
-    @State private var texturePage = false
+    @State private var stylePage = 0
     @AppStorage("cameraMinimal") private var minimal = false
     @AppStorage("cameraGold") private var gold = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -201,7 +201,7 @@ struct ContentView: View {
                 .frame(width: previewWidth, height: previewHeight)
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .overlay {
-                    if let frame = camera.styledPreview, !camera.styleAdjustment.isNeutral {
+                    if let frame = camera.styledPreview, !camera.styleAdjustment.isNeutral || camera.cinematicLensEffect == .anamorphic {
                         Image(decorative: frame, scale: 1)
                             .resizable().scaledToFill()
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
@@ -234,6 +234,12 @@ struct ContentView: View {
                             }.camProGlass(Circle()).accessibilityLabel("Reset styles")
                         } else {
                             guideMenu
+                            if camera.rawAvailable && !minimal {
+                                Button { camera.rawEnabled.toggle() } label: {
+                                    Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? accent : .white)
+                                        .padding(.horizontal, 12).frame(height: 44)
+                                }.camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
+                            }
                             Spacer()
                             if !minimal && camera.captureMode == .photo {
                                 Button { camera.setLive(!camera.livePhotosEnabled) } label: {
@@ -284,6 +290,7 @@ struct ContentView: View {
 
     private var pipelineBadge: String? {
         guard camera.captureMode == .photo else { return nil }
+        if camera.rawEnabled && camera.rawAvailable { return "RAW + PHOTO" }
         if camera.livePhotosEnabled { return camera.liveFramingAvailable ? "LIVE" : "LIVE UNAVAILABLE" }
         if camera.autoPortrait { return camera.depthCaptureAvailable && camera.includeDepthData ? "AUTO DEPTH" : "DEPTH UNAVAILABLE" }
         if camera.cinematicLensEffect != .off {
@@ -295,6 +302,7 @@ struct ContentView: View {
     private var guideMenu: some View {
         Menu {
             if camera.captureMode == .photo {
+                Toggle("RAW + Photo (DNG)", isOn: $camera.rawEnabled).disabled(!camera.rawAvailable)
                 Toggle("Automatic portraits", isOn: Binding(get: { camera.autoPortrait }, set: camera.setAutoPortrait))
                 Toggle("Live Photo", isOn: Binding(get: { camera.livePhotosEnabled }, set: camera.setLive))
             }
@@ -533,7 +541,7 @@ struct ContentView: View {
                     ),
                     in: 0...1
                 )
-                .tint(Color.primary)
+                .tint(accent)
                 .disabled(!camera.manualControlsEnabled)
                 .opacity(camera.manualControlsEnabled ? 1 : 0.45)
             } else {
@@ -587,7 +595,7 @@ struct ContentView: View {
                     ),
                     in: minZoom...maxZoom
                 )
-                .tint(Color.primary)
+                .tint(accent)
                 Text(zoomTitle)
                     .font(.system(size: 12, weight: .bold, design: .rounded))
                     .monospacedDigit()
@@ -659,7 +667,7 @@ struct ContentView: View {
                 ),
                 in: -2...2
             )
-            .tint(Color.primary)
+            .tint(accent)
             .disabled(!camera.manualControlsEnabled)
             .opacity(camera.manualControlsEnabled ? 1 : 0.45)
         }
@@ -667,11 +675,14 @@ struct ContentView: View {
 
     private var styleControlDetail: some View {
         VStack(spacing: 12) {
-            Picker("Styles", selection: $texturePage) {
-                Text("Palette").tag(false)
-                Text("Texture").tag(true)
-            }.pickerStyle(.segmented).frame(width: 220)
-            if texturePage {
+            Picker("Styles", selection: $stylePage) {
+                Text("Palette").tag(0)
+                Text("Texture").tag(1)
+                Text("LUTs").tag(2)
+            }.pickerStyle(.segmented).frame(maxWidth: 320)
+            if stylePage == 2 {
+                LUTStudio(camera: camera)
+            } else if stylePage == 1 {
                 HStack(spacing: 12) {
                     ForEach(SurfaceLook.allCases, id: \.self) { look in
                         Button { camera.updateTexture { $0.look = look } } label: {
@@ -715,7 +726,7 @@ struct ContentView: View {
         .padding(.horizontal, 18)
         .frame(maxWidth: .infinity).frame(height: 260)
         .background(.black)
-        .animation(reduceMotion ? nil : .snappy, value: texturePage)
+        .animation(reduceMotion ? nil : .snappy, value: stylePage)
     }
 
     private var cinematicControlDetail: some View {

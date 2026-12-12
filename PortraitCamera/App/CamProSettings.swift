@@ -91,8 +91,10 @@ enum MenuDisplayStyle: String, CaseIterable, Identifiable {
 }
 
 enum CamProTheme {
-    static let accent = Color.yellow
-    static let accentMuted = Color.yellow.opacity(0.18)
+    static var accent: Color {
+        (UserDefaults.standard.object(forKey: "cameraGold") as? Bool ?? true) ? .yellow : .mint
+    }
+    static var accentMuted: Color { accent.opacity(0.18) }
 }
 
 final class CamProSettings: ObservableObject {

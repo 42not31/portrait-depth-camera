@@ -32,7 +32,7 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
         case .off: return "No added depth blur"
         case .classic: return "Natural background separation"
         case .portrait: return "Focused subject with a soft falloff"
-        case .anamorphic: return "Wide, pronounced depth falloff"
+        case .anamorphic: return "Horizontal light streaks and oval background blur"
         case .dream: return "The strongest soft-focus background"
         }
     }
@@ -51,6 +51,8 @@ enum SurfaceLook: String, CaseIterable {
 }
 
 struct PhotoStyleAdjustment: Equatable {
+    var cube: ColorCube?
+    var mix: Double = 1
     var look: SurfaceLook = .standard
     var intensity: Double = 0.5
     var grain: Double = 0
@@ -61,7 +63,7 @@ struct PhotoStyleAdjustment: Equatable {
     static let neutral = PhotoStyleAdjustment()
 
     var isNeutral: Bool {
-        (look == .standard || intensity == 0) && grain == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
+        (cube == nil || mix == 0) && (look == .standard || intensity == 0) && grain == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
     }
 }
 
@@ -158,6 +160,10 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var liveSupported = false
     private var liveID: Int64?
     private var liveStill: Data?
+    @Published private(set) var rawAvailable = false
+    @Published var rawEnabled = false
+    private var pendingRaw: Data?
+    private var requestedRaw = false
     private var pendingStill: Data?
     private let saveQueue = DispatchQueue(label: "camera.still-save", qos: .userInitiated)
     private var savesInProgress = 0
@@ -180,7 +186,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     private let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
-    private let ciContext = CIContext()
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var videoInput: AVCaptureDeviceInput?
     private let maxPhotoSoftwareZoomFactor: CGFloat = 5.0
     private var isSessionConfigured = false
@@ -282,6 +288,9 @@ final class CameraModel: NSObject, ObservableObject {
 
             self.captureInFlight = true
             self.pendingStill = nil
+            self.pendingRaw = nil
+            self.requestedRaw = self.rawEnabled && requestedMode == .photo && !self.liveRequested
+                && !self.autoPortraitInput && self.lensRecipe == .off && self.activeCameraPosition == .back
             self.captureWarning = nil
             self.styleThisMovie = self.styleLiveMotion
             self.applyVideoOrientation()
@@ -309,7 +318,13 @@ final class CameraModel: NSObject, ObservableObject {
         flashMode: PhotoFlashMode
     ) -> AVCapturePhotoSettings {
         let settings: AVCapturePhotoSettings
-        if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+        if requestedRaw, let format = photoOutput.availableRawPhotoPixelFormatTypes.first(where: {
+            AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+        }) {
+            let codec: AVVideoCodecType = photoOutput.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
+            settings = AVCapturePhotoSettings(rawPixelFormatType: format, processedFormat: [AVVideoCodecKey: codec])
+            settings.photoQualityPrioritization = .speed
+        } else if photoOutput.availablePhotoCodecTypes.contains(.hevc) {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
             if let codec = settings.availableEmbeddedThumbnailPhotoCodecTypes.first {
                 settings.embeddedThumbnailPhotoFormat = [AVVideoCodecKey: codec, AVVideoWidthKey: 512, AVVideoHeightKey: 512]
@@ -317,7 +332,7 @@ final class CameraModel: NSObject, ObservableObject {
         } else {
             settings = AVCapturePhotoSettings()
         }
-        if photoOutput.maxPhotoQualityPrioritization == .quality {
+        if !requestedRaw && photoOutput.maxPhotoQualityPrioritization == .quality {
             settings.photoQualityPrioritization = preferQuality && !liveRequested ? .quality : .balanced
         }
         let requestedFlash = flashMode.captureMode
@@ -551,6 +566,13 @@ final class CameraModel: NSObject, ObservableObject {
         selectPhotoPipeline(auto: false, live: false, effect: effect)
     }
 
+    func setCube(_ cube: ColorCube?) {
+        updateTexture {
+            $0.cube = cube
+            $0.mix = 1
+        }
+    }
+
     func updateTexture(_ change: (inout PhotoStyleAdjustment) -> Void) {
         var value = styleAdjustment
         change(&value)
@@ -613,6 +635,8 @@ final class CameraModel: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             var adjusted = preset.adjustment
+            adjusted.cube = self.styleAdjustment.cube
+            adjusted.mix = self.styleAdjustment.mix
             adjusted.look = self.styleAdjustment.look
             adjusted.intensity = self.styleAdjustment.intensity
             adjusted.grain = self.styleAdjustment.grain
@@ -751,7 +775,15 @@ final class CameraModel: NSObject, ObservableObject {
         DispatchQueue.main.async { self.liveSupported = live }
         if !live { configureDepthDelivery(for: mode) }
         let depth = photoOutput.isDepthDataDeliveryEnabled && photoOutput.isDepthDataDeliverySupported
-        DispatchQueue.main.async { self.depthCaptureAvailable = depth }
+        let canCaptureRaw = mode == .photo && !live && !autoPortraitInput && lensRecipe == .off
+            && activeCameraPosition == .back && photoOutput.availableRawPhotoPixelFormatTypes.contains {
+                AVCapturePhotoOutput.isBayerRAWPixelFormat($0)
+            }
+        DispatchQueue.main.async {
+            self.depthCaptureAvailable = depth
+            self.rawAvailable = canCaptureRaw
+            if !canCaptureRaw { self.rawEnabled = false }
+        }
         applyVideoOrientation()
         applyPhotoOutputMirroring()
         if !withinExistingSessionConfiguration {
@@ -896,7 +928,7 @@ final class CameraModel: NSObject, ObservableObject {
         videoInput = newInput
     }
 
-    private func saveToPhotos(data original: Data, motion: Data? = nil, liveFallback: Bool = false, queuedStill: Bool = false, warning: String? = nil) {
+    private func saveToPhotos(data original: Data, motion: Data? = nil, liveFallback: Bool = false, queuedStill: Bool = false, warning: String? = nil, raw: Data? = nil) {
 
         var pairedMotion = motion
         let data: Data
@@ -915,10 +947,10 @@ final class CameraModel: NSObject, ObservableObject {
             pairedMotion = nil
             styleWarning = "Photo saved. Editable Styles unavailable."
         }
-        writeAsset(data, video: pairedMotion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill)
+        writeAsset(data, video: pairedMotion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill, raw: raw)
     }
 
-    private func writeAsset(_ data: Data, video: Data?, styleWarning: String?, queuedStill: Bool = false) {
+    private func writeAsset(_ data: Data, video: Data?, styleWarning: String?, queuedStill: Bool = false, raw: Data? = nil) {
         let latestThumbnail = makeLatestThumbnail(from: data)
         let complete: (String?, String?) -> Void = { identifier, message in
             self.sessionQueue.async {
@@ -946,13 +978,21 @@ final class CameraModel: NSObject, ObservableObject {
                 let request = PHAssetCreationRequest.forAsset()
                 identifier = request.placeholderForCreatedAsset?.localIdentifier
                 request.addResource(with: .photo, data: data, options: nil)
+                if let raw {
+                    let options = PHAssetResourceCreationOptions()
+                    options.uniformTypeIdentifier = "com.adobe.raw-image"
+                    options.originalFilename = "CamPro-\(UUID().uuidString).dng"
+                    request.addResource(with: .alternatePhoto, data: raw, options: options)
+                }
                 if let video {
                     let options = PHAssetResourceCreationOptions()
                     options.uniformTypeIdentifier = UTType.quickTimeMovie.identifier
                     request.addResource(with: .pairedVideo, data: video, options: options)
                 }
             }) { success, error in
-                if !success && video != nil {
+                if !success, let raw {
+                    self.writeAsset(raw, video: nil, styleWarning: "Pair rejected. Saved DNG only.", queuedStill: queuedStill)
+                } else if !success && video != nil {
                     self.writeAsset(data, video: nil, styleWarning: "Motion unavailable. Still saved.")
                 } else {
                     complete(success ? identifier : nil, success ? styleWarning : (error?.localizedDescription ?? "Save failed"))
@@ -1009,11 +1049,43 @@ final class CameraModel: NSObject, ObservableObject {
         photo: AVCapturePhoto,
         effect: CinematicLensEffect
     ) -> CGImage {
-        guard let result = separatedBackground(image, photo: photo, radius: CGFloat(effect.depthBlurRadius)) else {
+        let separated = separatedBackground(image, photo: photo, radius: CGFloat(effect.depthBlurRadius))
+        let input = CIImage(cgImage: separated ?? image)
+        if effect == .anamorphic {
+            let upright = activeVideoOrientation == .portrait || activeVideoOrientation == .portraitUpsideDown
+            let result = streaks(input, vertical: upright)
+            return ciContext.createCGImage(result, from: input.extent) ?? image
+        }
+        if effect == .dream {
+            let result = input.clampedToExtent().applyingFilter("CIBloom", parameters: [
+                kCIInputRadiusKey: input.extent.width / 65, kCIInputIntensityKey: 0.55
+            ])
+            return ciContext.createCGImage(result, from: input.extent) ?? image
+        }
+        guard let result = separated else {
             captureWarning = "No depth detected. Saved without lens blur."
             return image
         }
         return result
+    }
+
+    // Stretch bright highlights along the horizontal axis of the displayed frame.
+    private func streaks(_ input: CIImage, vertical: Bool) -> CIImage {
+        let channel = CIVector(x: 0.64, y: 2.15, z: 0.21, w: 0)
+        let lights = input.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": channel, "inputGVector": channel, "inputBVector": channel,
+            "inputBiasVector": CIVector(x: -2.46, y: -2.46, z: -2.46, w: 0)
+        ]).applyingFilter("CIColorClamp")
+        let length = vertical ? input.extent.height : input.extent.width
+        let flare = lights.applyingFilter("CIMotionBlur", parameters: [
+            kCIInputRadiusKey: length * 0.095, kCIInputAngleKey: vertical ? Double.pi / 2 : 0
+        ]).applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0.3, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 0.82, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 1.55, w: 0)
+        ])
+        return flare.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: input])
+            .cropped(to: input.extent)
     }
 
     private func separatedBackground(_ image: CGImage, photo: AVCapturePhoto, radius: CGFloat) -> CGImage? {
@@ -1044,7 +1116,11 @@ final class CameraModel: NSObject, ObservableObject {
                 "inputBiasVector": CIVector(x: -5, y: -5, z: -5, w: 0)
             ]).applyingFilter("CIColorClamp").applyingGaussianBlur(sigma: 3)
         } else { return nil }
-        let background = input.clampedToExtent().applyingGaussianBlur(sigma: Double(radius))
+        let oval = activeCinematicLensEffect == .anamorphic
+        let upright = activeVideoOrientation == .portrait || activeVideoOrientation == .portraitUpsideDown
+        let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.55 : 1, y: oval && !upright ? 0.55 : 1)
+        let background = input.transformed(by: squeeze).clampedToExtent()
+            .applyingGaussianBlur(sigma: Double(radius)).transformed(by: squeeze.inverted())
         let result = input.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputMaskImageKey: mask, kCIInputBackgroundImageKey: background
         ])
@@ -1091,6 +1167,7 @@ final class CameraModel: NSObject, ObservableObject {
             if let matrixOutput = matrix.outputImage { output = matrixOutput }
         }
 
+        if let cube = adjustment.cube { output = cube.apply(to: output, amount: adjustment.mix) }
         let bounds = output.extent
         let strength = adjustment.intensity
         switch adjustment.look {
@@ -1630,12 +1707,16 @@ final class CameraModel: NSObject, ObservableObject {
 
 extension CameraModel: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if photo.isRawPhoto {
+            pendingRaw = error == nil ? photo.fileDataRepresentation() : nil
+            return
+        }
         if photo.resolvedSettings.uniqueID == liveID {
             liveStill = error == nil ? photo.fileDataRepresentation() : nil
             return
         }
         if let error {
-            finishCapture(with: error.localizedDescription)
+            captureWarning = error.localizedDescription
             return
         }
 
@@ -1655,7 +1736,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                 styleAdjustment: activeCaptureStyle,
                 cinematicLensEffect: activeCinematicLensEffect
             ) else {
-                finishCapture(with: "Could not create the Portrait photo file")
+                captureWarning = "Could not create the Portrait photo file"
                 return
             }
             pendingStill = data
@@ -1670,7 +1751,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             aperture: activeCaptureAperture,
             styleAdjustment: activeCaptureStyle
         ) else {
-            finishCapture(with: "Could not create the photo file")
+            captureWarning = "Could not create the photo file"
             return
         }
         pendingStill = data
@@ -1720,22 +1801,28 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             }
             return
         }
+        let raw = pendingRaw
+        pendingRaw = nil
         guard let original = pendingStill else {
-            if let error { finishCapture(with: error.localizedDescription) }
+            if let raw {
+                writeAsset(raw, video: nil, styleWarning: "Saved DNG only")
+            } else {
+                finishCapture(with: captureWarning ?? error?.localizedDescription ?? "Capture failed")
+            }
             return
         }
         pendingStill = nil
-        let warning = captureWarning
+        let warning = requestedRaw && raw == nil ? "DNG unavailable. Saved processed photo." : captureWarning
         sessionQueue.async {
             self.savesInProgress += 1
             self.captureInFlight = false
-            let full = self.savesInProgress >= 2
+            let full = raw != nil || self.savesInProgress >= 2
             DispatchQueue.main.async {
                 self.saveQueueFull = full
                 self.isCapturing = false
             }
             self.saveQueue.async {
-                self.saveToPhotos(data: original, queuedStill: true, warning: warning)
+                self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
             }
         }
     }
@@ -1750,21 +1837,25 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                        from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = CACurrentMediaTime()
-        guard now - lastPreview >= 1.0 / 15 else { return }
+        let thermal = ProcessInfo.processInfo.thermalState
+        let constrained = thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled
+        guard now - lastPreview >= (constrained ? 0.125 : 1.0 / 15) else { return }
+        lastPreview = now
         let style = styleAdjustment
         let eyes = eyeFocusEnabled && !manualControlsEnabled
         let warnings = portraitWarningsEnabled
-        if !style.isNeutral && now - lastPreview >= 1.0 / 15 {
-            lastPreview = now
+        let flare = cinematicLensEffect == .anamorphic
+        if !style.isNeutral || flare {
             let input = CIImage(cvPixelBuffer: buffer)
-            let scale = min(1, 720 / max(input.extent.width, input.extent.height))
+            let scale = min(1, (constrained ? 480 : 720) / max(input.extent.width, input.extent.height))
             let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            if let frame = ciContext.createCGImage(small, from: small.extent) {
+            let display = flare ? streaks(small, vertical: false) : small
+            if let frame = ciContext.createCGImage(display, from: small.extent) {
                 let preview = applyStyleAdjustment(style, to: frame)
                 DispatchQueue.main.async { self.styledPreview = preview }
             }
         }
-        guard now - lastAnalysis >= 0.4 else { return }
+        guard !isCapturing, now - lastAnalysis >= (constrained ? 1.0 : 0.5) else { return }
         lastAnalysis = now
         let request = VNDetectFaceLandmarksRequest()
 
@@ -1813,7 +1904,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         let message = hint
         DispatchQueue.main.async {
             if self.portraitHint != message { self.portraitHint = message }
-            if self.styleAdjustment.isNeutral && self.styledPreview != nil { self.styledPreview = nil }
+            if self.styleAdjustment.isNeutral && self.cinematicLensEffect != .anamorphic && self.styledPreview != nil { self.styledPreview = nil }
         }
     }
 
