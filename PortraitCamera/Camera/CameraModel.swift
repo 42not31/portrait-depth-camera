@@ -906,7 +906,7 @@ final class CameraModel: NSObject, ObservableObject {
         if activeCameraPosition == .front {
             return mode == .portrait ? 1.5 : 2.0
         }
-        return mode == .photo ? maxPhotoSoftwareZoomFactor : 2.0
+        return mode == .photo ? maxPhotoSoftwareZoomFactor : 105.0 / 26.0
     }
 
     private func configureIfNeeded() {
@@ -1209,20 +1209,22 @@ final class CameraModel: NSObject, ObservableObject {
         ]).cropped(to: bounds)
     }
 
-    private func separatedBackground(_ image: CGImage, photo: AVCapturePhoto, radius: CGFloat) -> CGImage? {
+    private func separatedBackground(_ image: CGImage, photo: AVCapturePhoto, radius: CGFloat, teleZoom: CGFloat = 1) -> CGImage? {
         let input = CIImage(cgImage: image)
         let mask: CIImage
         if let matte = photo.portraitEffectsMatte {
-            mask = depthImage(matching: input, from: matte.mattingImage)
+            mask = depthImage(matching: input, from: matte.mattingImage, zoom: teleZoom)
         } else if let depth = photo.depthData {
             let map = depth.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32).depthDataMap
             guard CVPixelBufferLockBaseAddress(map, .readOnly) == kCVReturnSuccess else { return nil }
             var samples: [Float] = []
             let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map)
             if let base = CVPixelBufferGetBaseAddress(map) {
-                for y in stride(from: height/3, to: 2*height/3, by: 4) {
+                let dx = max(1, Int(CGFloat(width) / (6 * teleZoom)))
+                let dy = max(1, Int(CGFloat(height) / (6 * teleZoom)))
+                for y in stride(from: height/2 - dy, to: height/2 + dy, by: 4) {
                     let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(map)).assumingMemoryBound(to: Float.self)
-                    for x in stride(from: width/3, to: 2*width/3, by: 4) where row[x].isFinite && row[x] > 0 {
+                    for x in stride(from: width/2 - dx, to: width/2 + dx, by: 4) where row[x].isFinite && row[x] > 0 {
                         samples.append(row[x])
                     }
                 }
@@ -1232,11 +1234,25 @@ final class CameraModel: NSObject, ObservableObject {
             samples.sort()
             let gain = 6 / CGFloat(samples[samples.count * 2 / 3])
             let channel = CIVector(x: gain, y: 0, z: 0, w: 0)
-            mask = depthImage(matching: input, from: map).applyingFilter("CIColorMatrix", parameters: [
+            mask = depthImage(matching: input, from: map, zoom: teleZoom).applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": channel, "inputGVector": channel, "inputBVector": channel,
                 "inputBiasVector": CIVector(x: -5, y: -5, z: -5, w: 0)
             ]).applyingFilter("CIColorClamp").applyingGaussianBlur(sigma: 3)
         } else { return nil }
+        if teleZoom > 1 {
+            // Render round defocus highlights at bounded resolution. Keep subject detail at capture resolution.
+            let scale = min(1, 960 / max(input.extent.width, input.extent.height))
+            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let background = small.clampedToExtent()
+                .applyingFilter("CIDiscBlur", parameters: [kCIInputRadiusKey: radius * scale])
+                .cropped(to: small.extent)
+                .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            let edge = mask.clampedToExtent().applyingGaussianBlur(sigma: 0.8).cropped(to: input.extent)
+            let composite = input.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: background
+            ])
+            return ciContext.createCGImage(composite, from: input.extent)
+        }
         let oval = activeCinematicLensEffect == .anamorphic
         let upright = shotVertical
         let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.55 : 1, y: oval && !upright ? 0.55 : 1)
@@ -1501,9 +1517,22 @@ final class CameraModel: NSObject, ObservableObject {
         guard let croppedImage = primaryImage.cropping(to: cropRect) else {
             return photo.fileDataRepresentation()
         }
-        let depthProcessedImage = cinematicLensEffect == .off
-            ? croppedImage
-            : cinematicDepthEffectImage(from: croppedImage, photo: photo, effect: cinematicLensEffect)
+        let depthProcessedImage: CGImage
+        if cinematicLensEffect != .off {
+            depthProcessedImage = cinematicDepthEffectImage(from: croppedImage, photo: photo, effect: cinematicLensEffect)
+        } else if factor >= 1.8, activeCaptureAperture < 15.95 {
+            let side = CGFloat(min(croppedImage.width, croppedImage.height))
+            let amount = min(1, (16 - activeCaptureAperture) / 14.6)
+            let radius = side * min(0.032, factor * 0.009) * amount
+            if let separated = separatedBackground(croppedImage, photo: photo, radius: radius, teleZoom: factor) {
+                depthProcessedImage = separated
+            } else {
+                depthProcessedImage = croppedImage
+                captureWarning = "Tele crop saved without simulated blur"
+            }
+        } else {
+            depthProcessedImage = croppedImage
+        }
         let styledPortraitImage = applyStyleAdjustment(styleAdjustment, to: depthProcessedImage)
 
         var depthAuxiliaryInfo: (CFString, CFDictionary)?
@@ -1552,6 +1581,7 @@ final class CameraModel: NSObject, ObservableObject {
         ) else {
             // Never lose a genuine Portrait capture over a packaging
             // failure — fall back to the native, uncropped file.
+            captureWarning = "Saved original Portrait without crop"
             return photo.fileDataRepresentation()
         }
         return croppedData
@@ -1562,13 +1592,15 @@ final class CameraModel: NSObject, ObservableObject {
         return separatedBackground(image, photo: photo, radius: (16 - aperture) * 1.2)
     }
 
-    private func depthImage(matching image: CIImage, from pixelBuffer: CVPixelBuffer) -> CIImage {
+    private func depthImage(matching image: CIImage, from pixelBuffer: CVPixelBuffer, zoom: CGFloat = 1) -> CIImage {
         let source = CIImage(cvPixelBuffer: pixelBuffer)
         guard source.extent.width > 0, source.extent.height > 0 else { return source }
         let scaleX = image.extent.width / source.extent.width
         let scaleY = image.extent.height / source.extent.height
         return source
-            .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            .transformed(by: CGAffineTransform(scaleX: scaleX * zoom, y: scaleY * zoom))
+            .transformed(by: CGAffineTransform(translationX: image.extent.midX * (1 - zoom),
+                                              y: image.extent.midY * (1 - zoom)))
             .cropped(to: image.extent)
     }
 

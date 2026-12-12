@@ -40,7 +40,7 @@ struct ContentView: View {
         if camera.isUsingFrontCamera {
             return camera.captureMode == .photo ? [1.0, 2.0] : [1.0, 1.5]
         }
-        return camera.captureMode == .photo ? [1.0, 2.0, 3.0, 4.0, 5.0] : [1.0, 2.0]
+        return camera.captureMode == .photo ? [1.0, 2.0, 3.0, 4.0, 5.0] : [1, 50.0/26, 70.0/26, 85.0/26, 105.0/26]
     }
 
     private func formattedZoom(_ rawFactor: CGFloat) -> String {
@@ -54,7 +54,10 @@ struct ContentView: View {
     }
 
     private var zoomTitle: String {
-        formattedZoom(camera.zoomFactor)
+        if camera.captureMode == .portrait && !camera.isUsingFrontCamera {
+            return "\(Int((camera.zoomFactor * 26).rounded()))mm"
+        }
+        return formattedZoom(camera.zoomFactor)
     }
 
     private var previewAspectRatio: CGFloat {
@@ -449,6 +452,7 @@ struct ContentView: View {
     private var zoomButton: some View {
         Button(action: openZoomControl) {
             Text(zoomTitle)
+                .lineLimit(1).minimumScaleFactor(0.68)
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .foregroundStyle(Color.white)
                 .frame(width: 48, height: 48)
@@ -641,10 +645,11 @@ struct ContentView: View {
         let maxZoom = bounds.max() ?? 1.0
         let isUltraWide = !camera.isUsingFrontCamera && camera.captureMode == .photo && camera.photoLens == .ultraWide
 
-        return CameraControlDetail(title: isUltraWide ? "Ultra Wide Zoom" : "Zoom", onClose: { closeActiveControl() }) {
-            if primes && !isUltraWide && !camera.isUsingFrontCamera && camera.captureMode == .photo {
+        let tele = camera.captureMode == .portrait && !camera.isUsingFrontCamera
+        return CameraControlDetail(title: tele ? "Portrait · digital crop" : (isUltraWide ? "Ultra Wide Zoom" : "Zoom"), onClose: { closeActiveControl() }) {
+            if tele || (primes && !isUltraWide && !camera.isUsingFrontCamera && camera.captureMode == .photo) {
                 HStack {
-                    ForEach([26, 28, 35, 50, 85], id: \.self) { mm in
+                    ForEach(tele ? [26, 50, 70, 85, 105] : [26, 28, 35, 50, 85], id: \.self) { mm in
                         Button("\(mm)") { camera.setZoomFactor(CGFloat(mm) / 26) }
                             .frame(width: 44, height: 44)
                             .background(.white.opacity(abs(camera.zoomFactor * 26 - CGFloat(mm)) < 0.5 ? 0.3 : 0.06), in: Circle())
@@ -681,6 +686,21 @@ struct ContentView: View {
             CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
                                       set: { camera.setZoomFactor(CGFloat($0)) }),
                        limits: Double(minZoom)...Double(maxZoom), label: "Zoom", start: "minus", end: "plus")
+            if tele {
+                if camera.zoomFactor >= 1.8 {
+                    Picker("Saved background blur", selection: Binding(get: { camera.portraitAperture },
+                            set: camera.setPortraitAperture)) {
+                        Text("Off").tag(CGFloat(16))
+                        Text("Soft").tag(CGFloat(10))
+                        Text("Strong").tag(CGFloat(2.8))
+                    }.pickerStyle(.segmented)
+                    Text("Blur is baked into the photo when depth is available. Choose Off to edit in Photos.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Choose 50–105 mm and step back to frame your subject.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if isUltraWide {
                 Text("Manual crop for the rear Ultra Wide lens")
                     .font(.system(size: 11, weight: .medium))
