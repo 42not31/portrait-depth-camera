@@ -440,7 +440,7 @@ struct ContentView: View {
     }
 
     private var shutterButton: some View {
-        Button(action: shoot) { {
+        Button(action: shoot) {
             ZStack {
                 Circle()
                     .fill(.clear)
