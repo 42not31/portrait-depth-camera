@@ -139,6 +139,7 @@ final class PreviewView: UIView {
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard onZoomChanged != nil else { return }
         if gesture.state == .began {
             pinchStartZoom = lastDigitalZoom
         }

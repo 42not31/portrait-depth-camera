@@ -4,6 +4,8 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
+    @AppStorage("cameraGold") private var gold = true
+    @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
 
     private var toneBinding: Binding<Double> {
@@ -30,6 +32,21 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Appearance") {
+                    Toggle("Minimal controls", isOn: $minimal)
+                    Picker("Accent", selection: $gold) {
+                        Text("Gold").tag(true)
+                        Text("Mint").tag(false)
+                    }
+                }
+                Section {
+                    Toggle("Prioritize quality over speed", isOn: $camera.preferQuality)
+                    Toggle("Editable Live Photo styles", isOn: $camera.styleLiveMotion)
+                } header: {
+                    Text("Capture")
+                } footer: {
+                    Text("Live Photos use 1× and 4:3. Editable styles add video processing time. Switching to Live resets the in-camera look.")
+                }
                 Section {
                     Toggle("Mirror front camera", isOn: $settings.mirrorFrontCamera)
                     Toggle("Show focus reticle", isOn: $settings.showFocusReticle)
