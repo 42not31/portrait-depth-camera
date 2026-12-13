@@ -58,7 +58,7 @@ struct SettingsView: View {
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 62"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 63"
                     )
                 } header: {
                     Text("ABOUT")

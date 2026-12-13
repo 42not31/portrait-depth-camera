@@ -26,7 +26,7 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
         case .off: return 0
         case .classic: return 9
         case .portrait: return 13
-        case .anamorphic: return 18
+        case .anamorphic: return 10
         case .dream: return 22
         case .prime: return 8
         case .mist: return 12
@@ -39,7 +39,7 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
         case .off: return "No added depth blur"
         case .classic: return "Muted colour, deeper contrast and soft edges"
         case .portrait: return "Warm skin tones and a soft vignette"
-        case .anamorphic: return "Horizontal light streaks and oval background blur"
+        case .anamorphic: return "Neutral highlights and subtle oval background defocus"
         case .dream: return "Diffused highlights and a luminous finish"
         case .prime: return "Crisp fine detail with gentle corner falloff"
         case .mist: return "Warm diffusion around bright light sources"
@@ -93,7 +93,7 @@ final class StyleSession: ObservableObject {
     }
 }
 
-private struct PreviewState {
+struct PreviewState {
     var style = PhotoStyleAdjustment()
     var lens: CinematicLensEffect = .off
     var lensStrength = 0.75
@@ -217,7 +217,6 @@ final class CameraModel: NSObject, ObservableObject {
             self.lensRecipe = effect
             do {
                 try self.replaceCameraInput(for: .photo, lens: .wide)
-                self.configurePhotoOutput(for: .photo)
                 self.softwareZoomFactor = 1
                 let available = self.photoOutput.isLivePhotoCaptureEnabled
                 self.liveRequested = live && available
@@ -594,11 +593,6 @@ final class CameraModel: NSObject, ObservableObject {
             guard let self, self.isSessionConfigured, !self.captureInFlight, self.captureMode != mode else { return }
             do {
                 try self.replaceCameraInput(for: mode)
-                if mode == .portrait {
-                    self.lensRecipe = .off
-                    self.liveRequested = false
-                }
-                self.configurePhotoOutput(for: mode)
 
                 if mode == .portrait {
                     self.softwareZoomFactor = min(
@@ -634,7 +628,6 @@ final class CameraModel: NSObject, ObservableObject {
             guard let self, self.isSessionConfigured, !self.captureInFlight, self.photoLens != lens else { return }
             do {
                 try self.replaceCameraInput(for: .photo, lens: lens)
-                self.configurePhotoOutput(for: .photo)
                 self.softwareZoomFactor = 1.0
                 DispatchQueue.main.async {
                     self.photoLens = lens
@@ -666,7 +659,6 @@ final class CameraModel: NSObject, ObservableObject {
 
             do {
                 try self.replaceCameraInput(for: self.captureMode)
-                self.configurePhotoOutput(for: self.captureMode)
                 if self.activeCameraPosition == .front {
                     self.lensRecipe = .off
                     DispatchQueue.main.async { self.cinematicLensEffect = .off }
@@ -1170,6 +1162,14 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func replaceCameraInput(for mode: CaptureMode, lens: PhotoLens? = nil) throws {
         let camera = try makeCamera(for: mode, lens: lens)
+        if videoInput?.device.uniqueID == camera.uniqueID {
+            if mode == .portrait {
+                lensRecipe = .off
+                liveRequested = false
+            }
+            configurePhotoOutput(for: mode)
+            return
+        }
         let newInput = try AVCaptureDeviceInput(device: camera)
 
         let oldInput = videoInput
@@ -1187,13 +1187,19 @@ final class CameraModel: NSObject, ObservableObject {
             throw CameraError.unavailable
         }
         session.addInput(newInput)
+        videoInput = newInput
+        if mode == .portrait {
+            lensRecipe = .off
+            liveRequested = false
+        }
+        if activeCameraPosition == .front { lensRecipe = .off }
+        configurePhotoOutput(for: mode, withinExistingSessionConfiguration: true)
         session.commitConfiguration()
         if let old = oldInput?.device, old.exposureMode == .custom,
            old.isExposureModeSupported(.continuousAutoExposure), (try? old.lockForConfiguration()) != nil {
             old.exposureMode = .continuousAutoExposure
             old.unlockForConfiguration()
         }
-        videoInput = newInput
         lastEye = nil
         DispatchQueue.main.async {
             self.manualControlsEnabled = false
@@ -1326,12 +1332,12 @@ final class CameraModel: NSObject, ObservableObject {
         let separated = separatedBackground(image, photo: photo, radius: CGFloat(effect.depthBlurRadius) * shotStrength)
         if separated == nil { captureWarning = "Lens look saved without depth separation." }
         let input = CIImage(cgImage: separated ?? image)
-        let result = lensLook(input, effect: effect, vertical: shotVertical, strength: shotStrength)
+        let result = lensLook(input, effect: effect, strength: shotStrength)
         return ciContext.createCGImage(result, from: input.extent) ?? image
     }
 
     // Shared optical treatment. Full resolution capture also composites the depth mask.
-    private func lensLook(_ input: CIImage, effect: CinematicLensEffect, vertical: Bool, strength: Double) -> CIImage {
+    private func lensLook(_ input: CIImage, effect: CinematicLensEffect, strength: Double) -> CIImage {
         let bounds = input.extent
         let size = min(bounds.width, bounds.height)
         let result: CIImage
@@ -1371,26 +1377,9 @@ final class CameraModel: NSObject, ObservableObject {
                 kCIInputRadiusKey: size / 48, kCIInputIntensityKey: 0.82
             ]).cropped(to: bounds)
         case .anamorphic:
-            // Isolate highlights on a small canvas so the horizontal streak stays affordable.
-            let scale = min(1, 384 / max(bounds.width, bounds.height))
-            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let luma = CIVector(x: 0.64, y: 2.15, z: 0.21, w: 0)
-            let lights = small.applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": luma, "inputGVector": luma, "inputBVector": luma,
-                "inputBiasVector": CIVector(x: -1.85, y: -1.85, z: -1.85, w: 0)
-            ]).applyingFilter("CIColorClamp")
-            let flare = lights.applyingFilter("CIMotionBlur", parameters: [
-                kCIInputRadiusKey: (vertical ? small.extent.height : small.extent.width) * 0.14,
-                kCIInputAngleKey: vertical ? Double.pi / 2 : 0
-            ]).applyingFilter("CIColorMatrix", parameters: [
-                "inputRVector": CIVector(x: 0.14, y: 0, z: 0, w: 0),
-                "inputGVector": CIVector(x: 0, y: 0.56, z: 0, w: 0),
-                "inputBVector": CIVector(x: 0, y: 0, z: 1.4, w: 0)
-            ]).transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-            let base = input.applyingFilter("CIColorControls", parameters: [
-                kCIInputContrastKey: 1.16, kCIInputSaturationKey: 0.86
-            ])
-            result = flare.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: base])
+            // Broad white objects are not point lights. Keep the highlight colours intact.
+            result = input.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.97])
+                .applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.45, kCIInputRadiusKey: 1.7])
         }
         return input.applyingFilter("CIDissolveTransition", parameters: [
             kCIInputTargetImageKey: result.cropped(to: bounds), kCIInputTimeKey: strength
@@ -1443,7 +1432,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
         let oval = activeCinematicLensEffect == .anamorphic
         let upright = shotVertical
-        let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.55 : 1, y: oval && !upright ? 0.55 : 1)
+        let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.72 : 1, y: oval && !upright ? 0.72 : 1)
         let scale = min(1, 1280 / max(input.extent.width, input.extent.height))
         let transform = squeeze.scaledBy(x: scale, y: scale)
         let reduced = input.transformed(by: transform)
@@ -2030,7 +2019,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         if state.effects && (tick < lastPreview || tick - lastPreview >= interval - 0.002) {
             lastPreview = tick
-            effectDisplay.draw { [self] in
+            effectDisplay.draw(buffer: buffer, state: state) { [self] in
                 let full = CIImage(cvPixelBuffer: buffer)
                 let factor = max(1, state.zoom)
                 let rect = full.extent.insetBy(dx: full.extent.width * (1 - 1/factor) / 2,
@@ -2039,7 +2028,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let limit: CGFloat = hot ? 352 : (constrained ? 448 : (state.editing ? 576 : 704))
                 let scale = min(1, limit / max(input.extent.width, input.extent.height))
                 let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                let display = state.hidden ? small : lensLook(small, effect: state.lens, vertical: false, strength: state.lensStrength)
+                let display = state.hidden ? small : lensLook(small, effect: state.lens, strength: state.lensStrength)
                 var result = state.hidden ? small : styleImage(state.style, source: display, preview: true)
                 if state.peaking {
                     let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])

@@ -160,7 +160,9 @@ final class EffectDisplay {
     private let queue: MTLCommandQueue?
     private let context: CIContext?
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    private let slot = DispatchSemaphore(value: 1)
+    private let slot = DispatchSemaphore(value: 2)
+    private var cache: CVMetalTextureCache?
+    private var pipeline: MTLComputePipelineState?
     private let renderQueue = DispatchQueue(label: "camera.preview.render", qos: .userInitiated)
 
     init() {
@@ -172,23 +174,75 @@ final class EffectDisplay {
         layer.framebufferOnly = false
         layer.isOpaque = false
         layer.colorspace = colorSpace
-        layer.maximumDrawableCount = 2
+        layer.maximumDrawableCount = 3
         layer.allowsNextDrawableTimeout = true
-        layer.presentsWithTransaction = false
+        guard let device else { return }
+        renderQueue.async { [self] in
+            CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
+            guard let kernel = device.makeDefaultLibrary()?.makeFunction(name: "cameraPreview") else { return }
+            pipeline = try? device.makeComputePipelineState(function: kernel)
+        }
     }
 
-    func draw(_ makeImage: @escaping () -> CIImage) {
+    func draw(buffer: CVPixelBuffer, state: PreviewState, fallback: @escaping () -> CIImage) {
         guard let context, let queue, slot.wait(timeout: .now()) == .success else { return }
         renderQueue.async { [self] in
-            autoreleasepool { render(makeImage, context: context, queue: queue) }
+            autoreleasepool {
+                guard let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
+                    slot.signal()
+                    return
+                }
+                if !encode(buffer, state: state, target: drawable.texture, command: command) {
+                    render(fallback, context: context, drawable: drawable, command: command)
+                }
+                command.present(drawable)
+                command.addCompletedHandler { [slot] _ in slot.signal() }
+                command.commit()
+            }
         }
     }
 
-    private func render(_ makeImage: () -> CIImage, context: CIContext, queue: MTLCommandQueue) {
-        guard let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
-            slot.signal()
-            return
+    private func encode(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture,
+                        command: MTLCommandBuffer) -> Bool {
+        guard let pipeline, let cache, !state.peaking, state.style.cube == nil,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
+            return false
         }
+        func plane(_ index: Int, format: MTLPixelFormat) -> CVMetalTexture? {
+            var ref: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, format,
+                CVPixelBufferGetWidthOfPlane(buffer, index), CVPixelBufferGetHeightOfPlane(buffer, index), index, &ref)
+            return status == kCVReturnSuccess ? ref : nil
+        }
+        guard let yRef = plane(0, format: .r8Unorm), let uvRef = plane(1, format: .rg8Unorm),
+              let y = CVMetalTextureGetTexture(yRef), let uv = CVMetalTextureGetTexture(uvRef),
+              let encoder = command.makeComputeCommandEncoder() else { return false }
+        let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+        let hd = matrix != (kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String)
+        let style = state.style
+        let lens = CinematicLensEffect.allCases.firstIndex(of: state.lens) ?? 0
+        let texture = SurfaceLook.allCases.firstIndex(of: style.look) ?? 0
+        let params = [
+            SIMD4<Float>(Float(state.zoom), Float(lens), Float(state.lensStrength), hd ? 1 : 0),
+            SIMD4<Float>(Float(style.tone / 100), Float(style.color / 100), Float(style.palette), Float(style.highlights)),
+            SIMD4<Float>(Float(texture), Float(style.intensity), Float(style.grain), Float(style.vibrance))
+        ]
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(y, index: 0)
+        encoder.setTexture(uv, index: 1)
+        encoder.setTexture(target, index: 2)
+        params.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
+        encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
+        encoder.endEncoding()
+        command.addCompletedHandler { _ in
+            withExtendedLifetime((buffer, yRef, uvRef)) {}
+        }
+        return true
+    }
+
+    private func render(_ makeImage: () -> CIImage, context: CIContext,
+                        drawable: CAMetalDrawable, command: MTLCommandBuffer) {
         let input = makeImage()
         let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
         let scale = max(target.width / input.extent.width, target.height / input.extent.height)
@@ -197,9 +251,6 @@ final class EffectDisplay {
             translationX: target.midX - resized.extent.midX, y: target.midY - resized.extent.midY))
         let frame = centered.cropped(to: target)
         context.render(frame, to: drawable.texture, commandBuffer: command, bounds: target, colorSpace: colorSpace)
-        command.present(drawable)
-        command.addCompletedHandler { [slot] _ in slot.signal() }
-        command.commit()
     }
 }
 
