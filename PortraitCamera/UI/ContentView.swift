@@ -1481,7 +1481,7 @@ private struct LensGlass: View {
     }
 }
 
-private struct CameraControlDetailprivate struct CameraControlDetail<Content: View>: View {
+private struct CameraControlDetail<Content: View>: View {
     let title: String
     var width: CGFloat = 354
     let onClose: () -> Void
