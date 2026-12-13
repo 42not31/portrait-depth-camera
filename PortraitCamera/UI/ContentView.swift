@@ -109,7 +109,7 @@ struct ContentView: View {
     private var topControls: some View {
         CameraGlassGroup { toolbar }
             .frame(height: 48)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 10)
             .disabled(!camera.isRunning || camera.configuring || camera.isCapturing || remaining > 0)
     }
 
@@ -150,7 +150,7 @@ struct ContentView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if insetControls {
-                        wideShutter
+                        captureRow
                     } else if landscape && !panelOpen {
                         modePicker.padding(.bottom, 6).disabled(camera.configuring || camera.isCapturing || remaining > 0)
                     }
@@ -179,6 +179,8 @@ struct ContentView: View {
             }
         }
         .overlay { captureFeedbackOverlay }
+        .sensoryFeedback(.selection, trigger: camera.cinematicLensEffect)
+        .sensoryFeedback(.selection, trigger: camera.photoAspectRatio)
         .onChange(of: camera.isRunning) { _, running in if !running { cancelTimer() } }
         .overlay(alignment: .top) {
             if let message = camera.statusMessage, !camera.permissionDenied {
@@ -344,74 +346,95 @@ struct ContentView: View {
         HStack(spacing: 8) {
             if editing {
                 Button { closeActiveControl() } label: {
-                    Image(systemName: "checkmark").frame(width: 44, height: 44)
-                }.camProGlass(Circle()).accessibilityLabel("Done")
-                Spacer()
-                Text(camera.comparing ? "Original" : "Styles").font(.headline).contentTransition(.interpolate)
-                Spacer()
-                Image(systemName: "rectangle.on.rectangle").frame(width: 44, height: 44)
-                    .camProGlass(Circle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in if !camera.comparing { camera.comparing = true } }
-                        .onEnded { _ in camera.comparing = false })
-                    .accessibilityLabel("Hold for original")
-                Button { camera.resetStyleAdjustment() } label: {
-                    Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
-                }.camProGlass(Circle()).accessibilityLabel("Reset styles")
-            } else if wide {
-                Spacer()
-                guideMenu
-                if !camera.customExposure {
-                    Button { performMenuAction(.flash) } label: {
-                        Image(systemName: flashSymbol).frame(width: 44, height: 44)
-                    }.accessibilityLabel("Flash " + camera.photoFlashMode.title)
-                }
-                Menu {
-                    ForEach(PhotoAspectRatio.allCases) { ratio in
-                        Button(ratioTitle(ratio)) { camera.setPhotoAspectRatio(ratio) }
-                    }
-                } label: {
-                    Text(ratioTitle(.sixteenNine)).font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
-                }
-                Button { performMenuAction(.style) } label: {
-                    Image(systemName: camera.styleAdjustment.isNeutral ? "swatchpalette" : "swatchpalette.fill")
-                        .frame(width: 44, height: 44)
-                }.accessibilityLabel("Styles")
-                if timerSeconds > 0 || interval > 0 { Image(systemName: "timer") }
-                Spacer()
+                    ActionGlyph(symbol: "checkmark", selected: true)
+                }.accessibilityLabel("Done")
+                Spacer(minLength: 0)
+                HStack(spacing: 0) {
+                    Image(systemName: "rectangle.on.rectangle")
+                        .frame(width: 44, height: 44).contentShape(Circle())
+                        .gesture(DragGesture(minimumDistance: 0)
+                            .onChanged { _ in if !camera.comparing { camera.comparing = true } }
+                            .onEnded { _ in camera.comparing = false })
+                        .accessibilityLabel("Compare with original")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { camera.comparing.toggle() }
+                    Button { camera.resetStyleAdjustment() } label: {
+                        ActionGlyph(symbol: "arrow.counterclockwise")
+                    }.accessibilityLabel("Reset styles")
+                }.camProGlass(Capsule())
             } else {
-                guideMenu
-                if !minimal && !camera.livePhotosEnabled {
-                    Menu {
-                        ForEach(PhotoAspectRatio.allCases) { ratio in
-                            Button(ratio.title) { camera.setPhotoAspectRatio(ratio) }
-                        }
-                    } label: {
-                        Text(camera.photoAspectRatio.title).font(.subheadline.weight(.semibold))
-                            .frame(minWidth: 48, minHeight: 44)
-                    }.camProGlass(Capsule()).accessibilityLabel("Aspect ratio")
-                }
-                if interval > 0 { Image(systemName: "timer").accessibilityLabel("Interval shooting") } else if timerSeconds > 0 { Text("\(timerSeconds)s").font(.caption.bold()).foregroundStyle(accent) }
-                if camera.rawAvailable && !minimal {
-                    Button { camera.rawEnabled.toggle() } label: {
-                        Text("RAW").font(.caption.bold()).foregroundStyle(camera.rawEnabled ? Color.black : .white)
-                            .padding(.horizontal, 12).frame(height: 44)
-                    }.background(camera.rawEnabled ? Color.white : .clear, in: Capsule()).camProGlass(Capsule()).accessibilityValue(camera.rawEnabled ? "On" : "Off")
-                }
-                Spacer()
-                if !minimal && camera.captureMode == .photo {
-                    Button { camera.setLive(!camera.livePhotosEnabled) } label: {
-                        Image(systemName: camera.livePhotosEnabled ? "livephoto" : "livephoto.slash")
-                            .foregroundStyle(camera.livePhotosEnabled ? accent : .white)
-                            .frame(width: 44, height: 44)
-                    }.camProGlass(Circle()).accessibilityLabel("Live Photo")
+                HStack(spacing: 0) {
+                    if !camera.customExposure {
+                        Button { performMenuAction(.flash) } label: {
+                            ActionGlyph(symbol: flashSymbol, selected: camera.photoFlashMode == .on)
+                        }.accessibilityLabel("Flash " + camera.photoFlashMode.title)
+                    }
+                    if !minimal && !camera.livePhotosEnabled {
+                        Menu {
+                            ForEach(PhotoAspectRatio.allCases) { ratio in
+                                Button {
+                                    camera.setPhotoAspectRatio(ratio)
+                                } label: {
+                                    if ratio == camera.photoAspectRatio {
+                                        Label(ratioTitle(ratio), systemImage: "checkmark")
+                                    } else { Text(ratioTitle(ratio)) }
+                                }
+                            }
+                        } label: {
+                            Text(ratioTitle(camera.photoAspectRatio))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .frame(minWidth: 54, minHeight: 44)
+                        }.accessibilityLabel("Aspect ratio").accessibilityValue(ratioTitle(camera.photoAspectRatio))
+                    }
+                    if camera.rawAvailable && !minimal && !camera.livePhotosEnabled {
+                        Button { camera.rawEnabled.toggle() } label: {
+                            Text("RAW").font(.caption.bold())
+                                .foregroundStyle(camera.rawEnabled ? Color.black : Color.white)
+                                .frame(width: 44, height: 34)
+                                .background(camera.rawEnabled ? Color.white : .clear, in: Capsule())
+                                .frame(height: 44).contentShape(Rectangle())
+                        }.accessibilityValue(camera.rawEnabled ? "On" : "Off")
+                    }
+                    if camera.captureMode == .photo && (!minimal || camera.livePhotosEnabled) {
+                        Button { camera.setLive(!camera.livePhotosEnabled) } label: {
+                            ActionGlyph(symbol: camera.livePhotosEnabled ? "livephoto" : "livephoto.slash",
+                                        selected: camera.livePhotosEnabled)
+                        }.accessibilityLabel("Live Photo").accessibilityValue(camera.livePhotosEnabled ? "On" : "Off")
+                    }
+                }.camProGlass(Capsule())
+                Spacer(minLength: 0)
+                if interval > 0 || timerSeconds > 0 {
+                    Image(systemName: "timer").font(.caption.bold()).frame(width: 14)
+                        .accessibilityLabel(interval > 0 ? "Interval shooting" : "Timer on")
                 }
                 if !camera.livePhotosEnabled {
-                    Button { performMenuAction(.style) } label: {
-                        Image(systemName: camera.styleAdjustment.isNeutral ? "swatchpalette" : "swatchpalette.fill").frame(width: 44, height: 44)
-                    }.camProGlass(Circle()).accessibilityLabel("Styles")
+                    HStack(spacing: 0) {
+                        shortcut(.style, active: !camera.styleAdjustment.isNeutral)
+                        shortcut(.cinematic, active: camera.cinematicLensEffect != .off)
+                    }.camProGlass(Capsule())
                 }
+                guideMenu
             }
         }
+        .overlay {
+            if editing {
+                Text(camera.comparing ? "Original" : "Styles").font(.headline)
+                    .contentTransition(.interpolate).shadow(radius: 4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .font(.system(size: 18, weight: .medium))
+        .buttonStyle(CameraPressStyle())
+    }
+
+    private func shortcut(_ item: CameraMenuItem, active: Bool) -> some View {
+        Button {
+            if activeMenuItem == item { closeActiveControl() } else { performMenuAction(item) }
+        } label: {
+            ActionGlyph(symbol: item.systemImage, selected: active || activeMenuItem == item)
+        }
+        .accessibilityLabel(item.title)
+        .accessibilityValue(menuValueText(item) ?? "")
     }
 
     private var flashSymbol: String {
@@ -479,7 +502,7 @@ struct ContentView: View {
             }
             Button("Settings") { showSettings = true }
         } label: {
-            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+            ActionGlyph(symbol: "ellipsis")
         }.camProGlass(Circle()).accessibilityLabel("Capture options")
     }
 
@@ -487,29 +510,25 @@ struct ContentView: View {
         Color.black.opacity(showCaptureFeedback ? 0.32 : 0).ignoresSafeArea().allowsHitTesting(false)
     }
 
-    private var wideShutter: some View {
-        VStack(spacing: 8) {
-            if !panelOpen {
-                HStack(spacing: 6) {
-                    if camera.captureMode == .photo && !camera.isUsingFrontCamera && !camera.autoPortrait && camera.cinematicLensEffect == .off {
-                        let alternate: PhotoLens = camera.photoLens == .wide ? .ultraWide : .wide
-                        Button(alternate.title) { camera.setPhotoLens(alternate) }
-                            .frame(width: 48, height: 48)
-                    }
+    // This row sits inside the frame at 9:16 and below it at narrower ratios.
+    private var captureRow: some View {
+        ZStack {
+            HStack(spacing: 0) {
+                if !camera.livePhotosEnabled {
                     zoomButton
                 }
-                .font(.subheadline.weight(.semibold))
-                .background(.black.opacity(0.36), in: Capsule())
-                .disabled(remaining > 0)
-            }
-            ZStack {
-                shutterButton
-                HStack { Spacer(); menuButton.disabled(remaining > 0) }
-                    .padding(.horizontal, 26)
-            }.frame(height: 78)
+                Spacer(minLength: 0)
+                menuButton
+            }.padding(.horizontal, 20).disabled(remaining > 0)
+            shutterButton
         }
-        .padding(.bottom, 8)
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.32)], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+        .frame(height: 84)
+        .background {
+            if insetControls {
+                LinearGradient(colors: [.clear, .black.opacity(0.44)], startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+            }
+        }
         .disabled(!camera.isRunning || camera.configuring || camera.isCapturing)
     }
 
@@ -518,44 +537,26 @@ struct ContentView: View {
         if editing {
             StyleEditor(camera: camera, styles: camera.styles)
                 .frame(width: landscape ? 354 : nil)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.move(edge: landscape ? .trailing : .bottom).combined(with: .opacity))
+        } else if landscape {
+            VStack(spacing: 8) {
+                latestPhotoButton.disabled(remaining > 0)
+                zoomButton.disabled(remaining > 0 || camera.livePhotosEnabled)
+                shutterButton
+                menuButton.disabled(remaining > 0)
+                rotateCameraButton.disabled(remaining > 0)
+            }.frame(width: 88)
         } else {
-            if landscape {
-                VStack(spacing: 7) {
-                    latestPhotoButton.disabled(remaining > 0)
-                    zoomButton.disabled(remaining > 0 || camera.livePhotosEnabled)
-                    shutterButton
-                    menuButton.disabled(remaining > 0)
-                    rotateCameraButton.disabled(remaining > 0)
-                }.frame(width: 88)
-            } else if insetControls {
+            VStack(spacing: 8) {
+                if !insetControls { captureRow }
                 HStack {
                     latestPhotoButton
-                    Spacer()
+                    Spacer(minLength: 4)
                     modePicker
-                    Spacer()
+                    Spacer(minLength: 4)
                     rotateCameraButton
-                }.padding(.horizontal, 20).frame(height: 54).disabled(remaining > 0)
-            } else {
-            VStack(spacing: 4) {
-                modePicker.disabled(remaining > 0)
-                HStack(spacing: 0) {
-                    latestPhotoButton.disabled(remaining > 0)
-                    Spacer()
-                    zoomButton.disabled(camera.livePhotosEnabled || remaining > 0)
-                    Spacer()
-                    shutterButton
-                    Spacer()
-                    menuButton.disabled(remaining > 0)
-                    Spacer()
-                    rotateCameraButton.disabled(remaining > 0)
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 92)
-                .background(.black.opacity(wide ? 0.5 : 0), in: Capsule())
-                .padding(.horizontal, 8)
-            }
-            .padding(.bottom, 6)
+                .padding(.horizontal, 20).frame(height: 54).disabled(remaining > 0)
             }
         }
     }
@@ -576,7 +577,6 @@ struct ContentView: View {
             }
             .frame(width: 46, height: 46)
             .background(Color.white.opacity(0.08), in: Circle())
-            .camProGlass(Circle())
             .clipShape(Circle())
             .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
         }
@@ -591,14 +591,14 @@ struct ContentView: View {
         Button(action: openZoomControl) {
             Text(zoomTitle)
                 .lineLimit(1).minimumScaleFactor(0.68)
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(Color.white)
-                .frame(width: 48, height: 48)
+                .frame(width: 60, height: 46)
                 .contentTransition(.numericText())
-                .camProGlass(Circle())
+                .camProGlass(Capsule())
         }
         .buttonStyle(CameraPressStyle())
-        .accessibilityLabel("Zoom \(zoomTitle); tap to change")
+        .accessibilityLabel("Change zoom").accessibilityValue(zoomTitle)
     }
 
     private func cancelTimer() {
@@ -641,11 +641,12 @@ struct ContentView: View {
         Button(action: shoot) {
             ZStack {
                 Circle()
-                    .stroke(.white, lineWidth: 3)
-                    .frame(width: 70, height: 70)
+                    .fill(.black.opacity(0.36))
+                    .overlay { Circle().strokeBorder(.white, lineWidth: 2.5) }
+                    .frame(width: 76, height: 76)
                 Circle()
                     .fill(camera.isCapturing ? Color.white.opacity(0.35) : .white)
-                    .frame(width: 59, height: 59)
+                    .frame(width: 63, height: 63)
                     .overlay { Circle().stroke(Color.black.opacity(0.18), lineWidth: 1) }
             }
         }
@@ -671,11 +672,11 @@ struct ContentView: View {
                 }
             }
         } label: {
-            Image(systemName: isMenuOpen ? "xmark" : "slider.horizontal.3")
+            Image(systemName: isMenuOpen ? "xmark" : "circle.grid.3x3.fill")
                 .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color.white)
-                .frame(width: 48, height: 48)
+                .frame(width: 46, height: 46)
                 .contentShape(Circle())
                 .camProGlass(Circle())
         }
@@ -686,7 +687,6 @@ struct ContentView: View {
     private var controlMenu: some View {
         let compact = settings.menuDisplayStyle == .iconsOnly
         let columns = min(visibleMenuItems.count, compact ? 4 : (visibleMenuItems.count == 5 || visibleMenuItems.count == 6 ? 3 : 4))
-        let shape = RoundedRectangle(cornerRadius: 28, style: .continuous)
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
             ForEach(visibleMenuItems) { item in
                 Button { performMenuAction(item) } label: {
@@ -697,11 +697,9 @@ struct ContentView: View {
                 .accessibilityValue(menuValueText(item) ?? "")
             }
         }
-        .padding(9)
-        .frame(width: min(358, CGFloat(columns) * (compact ? 62 : 85) + 18))
-        .background(.black.opacity(0.44), in: shape)
-        .camProGlass(shape)
-        .overlay(shape.stroke(.white.opacity(0.15), lineWidth: 0.7))
+        .padding(12)
+        .frame(width: min(360, CGFloat(columns) * (compact ? 64 : 84) + 24))
+        .cameraPanel()
         .padding(.bottom, 8)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Camera controls")
@@ -744,7 +742,7 @@ struct ContentView: View {
             HStack {
                 Toggle("Peaking", isOn: $camera.peaking)
                 Spacer()
-                Text("Hold 3×").padding(12).camProGlass(Capsule())
+                Text("Hold 3×").frame(width: 82, height: 44).background(.white.opacity(0.1), in: Capsule())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { _ in loupe = true }
                         .onEnded { _ in loupe = false })
                     .onDisappear { loupe = false }
@@ -764,42 +762,28 @@ struct ContentView: View {
         let isUltraWide = !camera.isUsingFrontCamera && camera.captureMode == .photo && camera.photoLens == .ultraWide
 
         let tele = camera.captureMode == .portrait && !camera.isUsingFrontCamera
-        return CameraControlDetail(title: tele ? "Portrait · digital crop" : (isUltraWide ? "Ultra Wide Zoom" : "Zoom"), onClose: { closeActiveControl() }) {
-            if tele || (primes && !isUltraWide && !camera.isUsingFrontCamera && camera.captureMode == .photo) {
-                HStack {
+        return CameraControlDetail(title: (tele ? "Portrait  " : "Zoom  ") + zoomTitle, onClose: closeActiveControl) {
+            HStack(spacing: 6) {
+                if tele || (primes && !isUltraWide && !camera.isUsingFrontCamera) {
                     ForEach(tele ? [26, 50, 70, 85, 105] : [26, 28, 35, 50, 85], id: \.self) { mm in
-                        Button("\(mm)") { camera.setZoomFactor(CGFloat(mm) / 26) }
-                            .frame(width: 44, height: 44)
-                            .background(.white.opacity(abs(camera.zoomFactor * 26 - CGFloat(mm)) < 0.5 ? 0.3 : 0.06), in: Circle())
+                        choiceButton(String(mm), isSelected: abs(camera.zoomFactor * 26 - CGFloat(mm)) < 0.5) {
+                            camera.setZoomFactor(CGFloat(mm) / 26)
+                        }.accessibilityLabel("\(mm) millimeters equivalent")
                     }
-                    Text("mm").font(.caption)
-                }.font(.subheadline.monospacedDigit()).accessibilityLabel("Equivalent digital crops")
-            } else {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
+                    Text("mm").font(.caption).foregroundStyle(.secondary)
+                } else {
                     ForEach(bounds, id: \.self) { preset in
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                camera.setZoomFactor(preset)
-                            }
-                        } label: {
-                            Text(formattedZoom(preset))
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .monospacedDigit()
-                                .frame(minWidth: 42, minHeight: 30)
-                                .foregroundStyle(abs(camera.zoomFactor - preset) < 0.05 ? Color.black : Color.primary)
-                                .background(
-                                    abs(camera.zoomFactor - preset) < 0.05
-                                        ? CamProTheme.accent.opacity(0.85)
-                                        : Color.white.opacity(0.08),
-                                    in: Capsule()
-                                )
+                        choiceButton(formattedZoom(preset), isSelected: abs(camera.zoomFactor - preset) < 0.05) {
+                            camera.setZoomFactor(preset)
                         }
-                        .buttonStyle(CameraPressStyle())
                     }
                 }
             }
-
+            if !camera.isUsingFrontCamera && camera.captureMode == .photo && !camera.autoPortrait && camera.cinematicLensEffect == .off {
+                Picker("Rear lens", selection: Binding(get: { camera.photoLens }, set: camera.setPhotoLens)) {
+                    Text("0.5× Ultra Wide").tag(PhotoLens.ultraWide)
+                    Text("1× Wide").tag(PhotoLens.wide)
+                }.pickerStyle(.segmented)
             }
             CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
                                       set: { camera.setZoomFactor(CGFloat($0)) }),
@@ -815,7 +799,7 @@ struct ContentView: View {
                     Text("Blur is baked into the photo when depth is available. Choose Off to edit in Photos.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Choose 50–105 mm and step back to frame your subject.")
+                    Text("50–105 mm uses a digital crop. Step back to frame your subject.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -889,19 +873,24 @@ struct ContentView: View {
     }
 
     private var cinematicControlDetail: some View {
-        CameraControlDetail(title: "Cinema lenses", width: 352, onClose: { closeActiveControl() }) {
-
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                ForEach(CinematicLensEffect.allCases) { effect in
-                        CinematicLensPresetButton(
-                            effect: effect,
-                            isSelected: camera.cinematicLensEffect == effect
-                        ) {
-                        camera.setCinematicLensEffect(effect)
+        let lens = camera.cinematicLensEffect
+        let percent = Int((camera.lensStrength * 100).rounded())
+        return CameraControlDetail(title: lens == .off ? "Cinema lenses" : "\(lens.rawValue)  \(percent)%", onClose: closeActiveControl) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(CinematicLensEffect.allCases) { effect in
+                            CinematicLensPresetButton(effect: effect, isSelected: lens == effect) {
+                                camera.setCinematicLensEffect(effect)
+                            }.id(effect)
+                        }
                     }
                 }
+                .frame(height: 72)
+                .onChange(of: lens, initial: true) { old, new in
+                    withAnimation(reduceMotion || old == new ? nil : .snappy(duration: 0.24)) {
+                        reader.scrollTo(new, anchor: .center)
+                    }
                 }
             }
 
@@ -915,6 +904,8 @@ struct ContentView: View {
                     Text("Tap to place").tag(FlareMode.tap)
                     Text("No flare").tag(FlareMode.off)
                 }.pickerStyle(.segmented)
+                Text(camera.flareMode == .tap ? "Close this panel and tap a light in the frame." : "Oval blur uses depth when you take the photo.")
+                    .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(camera.cinematicLensEffect.detail)
                     .font(.footnote)
@@ -926,26 +917,14 @@ struct ContentView: View {
 
     private func choiceButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 3) {
-                Text(title)
-                if isSelected {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                }
-            }
-            .font(.system(size: 12, weight: .semibold, design: .rounded))
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .foregroundStyle(Color.primary)
-            .background {
-                if isSelected {
-                    CamProTheme.accent.opacity(0.28)
-                } else {
-                    Color.clear
-                }
-            }
-            .clipShape(Capsule())
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .foregroundStyle(isSelected ? Color.black : .white)
+                .background(isSelected ? Color.white : .white.opacity(0.09), in: Capsule())
         }
         .buttonStyle(CameraPressStyle())
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private func menuValueText(_ item: CameraMenuItem) -> String? {
@@ -1013,14 +992,10 @@ struct ContentView: View {
             modeButton(.photo)
             modeButton(.portrait)
         }
-        .padding(3)
-        .frame(width: 184, height: 44)
-        .background(Color.black.opacity(0.14), in: Capsule())
+        .padding(.horizontal, 4)
+        .frame(width: 194, height: 46)
         .camProGlass(Capsule())
-        .overlay {
-            Capsule()
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.7)
-        }
+        .sensoryFeedback(.selection, trigger: displayedCaptureMode)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Capture mode")
     }
@@ -1037,21 +1012,15 @@ struct ContentView: View {
                 if isSelected {
                     Capsule()
                         .fill(Color.white)
-                        .overlay {
-                            Capsule()
-                                .stroke(Color.white.opacity(0.46), lineWidth: 0.8)
-                        }
-                        .camProGlass(Capsule())
-                        .shadow(color: .black.opacity(0.34), radius: 8, y: 3)
+                        .frame(height: 38)
                         .matchedGeometryEffect(id: "selectedCaptureMode", in: modeSelectionNamespace)
                 }
-                Text(mode.title)
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .tracking(0.75)
+                Text(mode.title.capitalized)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
                     .contentTransition(.interpolate)
             }
-            .frame(maxWidth: .infinity, minHeight: 34)
+            .frame(maxWidth: .infinity).frame(height: 44)
             .contentShape(Capsule())
         }
         .buttonStyle(CameraPressStyle())
@@ -1143,12 +1112,12 @@ private enum CameraMenuItem: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .focus: return "scope"
         case .zoom: return "plus.magnifyingglass"
-        case .lens: return "circle.circle"
+        case .lens: return "camera.filters"
         case .aspectRatio: return "viewfinder"
         case .flash: return "bolt.fill"
         case .exposure: return "sun.max"
-        case .style: return "paintpalette"
-        case .cinematic: return "camera.filters"
+        case .style: return "swatchpalette"
+        case .cinematic: return "camera.aperture"
         case .settings: return "gearshape"
         }
     }
@@ -1171,20 +1140,19 @@ private struct CameraMenuRow: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
-        VStack(spacing: 4) {
+        VStack(spacing: 3) {
             Image(systemName: item.systemImage)
                 .font(.system(size: 18, weight: .medium))
-                .frame(height: 24)
+                .frame(width: 42, height: 42)
+                .background(.white.opacity(0.105), in: Circle())
             if displayStyle == .iconsAndText {
-                Text(title).font(.caption.weight(.semibold))
+                Text(title).font(.caption.weight(.medium))
                 Text(valueText ?? " ").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
             }
         }
         .lineLimit(1).minimumScaleFactor(0.75)
-        .frame(maxWidth: .infinity, minHeight: displayStyle == .iconsOnly ? 52 : 80)
-        .background(.white.opacity(0.09), in: shape)
-        .contentShape(shape)
+        .frame(maxWidth: .infinity, minHeight: displayStyle == .iconsOnly ? 48 : 84)
+        .contentShape(Rectangle())
     }
 }
 
@@ -1207,63 +1175,55 @@ private struct StyleEditor: View {
                 Text("Light").tag(3)
                 Text("Texture").tag(1)
                 Text("LUTs").tag(2)
-            }.pickerStyle(.segmented).frame(maxWidth: 320)
+            }.pickerStyle(.segmented).frame(maxWidth: .infinity)
             if stylePage == 2 {
                 LUTStudio(camera: camera, styles: styles)
             } else if stylePage == 3 {
-                VStack(spacing: 8) {
-                    LabeledContent("Highlights", value: styles.value.highlights.formatted(.percent.precision(.fractionLength(0))))
-                    Slider(value: adjustment(\.highlights)).accessibilityLabel("Highlight compression")
-                    LabeledContent("Vibrance", value: String(format: "%+.0f", styles.value.vibrance * 100))
-                    Slider(value: adjustment(\.vibrance), in: -1...1).accessibilityLabel("Vibrance")
+                VStack(spacing: 6) {
+                    StyleDial(title: "Highlights", value: adjustment(\.highlights), symbol: "sun.max")
+                    StyleDial(title: "Vibrance", value: adjustment(\.vibrance), symbol: "circle.lefthalf.filled", limits: -1...1)
                     Button("Reset light") { camera.updateTexture { $0.highlights = 0; $0.vibrance = 0 } }
                         .frame(minHeight: 44)
                 }
             } else if stylePage == 1 {
-                HStack(spacing: 12) {
+                HStack(spacing: 6) {
                     ForEach(SurfaceLook.allCases, id: \.self) { look in
+                        let active = styles.value.look == look
                         Button { camera.updateTexture { $0.look = look } } label: {
-                            VStack {
-                                Image(systemName: look.symbol)
-                                    .frame(width: 46, height: 46)
-                                    .foregroundStyle(camera.styleAdjustment.look == look ? Color.black : .white)
-                                    .background(camera.styleAdjustment.look == look ? Color.white : .white.opacity(0.12), in: Circle())
-                                Text(look.rawValue).font(.caption).foregroundStyle(.white)
-                            }
+                            LookSymbol(title: look.rawValue, symbol: look.symbol, active: active)
                         }
+                        .buttonStyle(CameraPressStyle())
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
-                LabeledContent("Strength") {
-                    Slider(value: Binding(get: { camera.styleAdjustment.intensity },
-                                          set: { value in camera.updateTexture { $0.intensity = value } }))
-                        .disabled(camera.styleAdjustment.look == .standard)
-                }
-                LabeledContent("Grain") {
-                    Slider(value: Binding(get: { camera.styleAdjustment.grain },
-                                          set: { value in camera.updateTexture { $0.grain = value } }))
-                }
+                StyleDial(title: "Strength", value: adjustment(\.intensity), symbol: "circle.fill")
+                    .disabled(styles.value.look == .standard)
+                    .opacity(styles.value.look == .standard ? 0.45 : 1)
+                StyleDial(title: "Grain", value: adjustment(\.grain), symbol: "circle.grid.3x3.fill")
             } else {
                 PhotoStylePresetPicker(selectedStyle: camera.selectedPhotoStyle, select: camera.applyStylePreset)
-                    .frame(height: 58)
+                    .frame(height: 70)
                 HStack(spacing: 20) {
                     StyleGridPad(tone: styles.value.tone, color: styles.value.color) { tone, color in
                         camera.setStyleAdjustment(tone: tone, color: color)
                     }
                         .frame(width: 126, height: 126)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Tone  \(Int(camera.styleAdjustment.tone))")
-                        Text("Warmth  \(Int(camera.styleAdjustment.color))")
-                        Text("Palette  \(Int(camera.styleAdjustment.palette))")
-                        PaletteSlider(value: Binding(get: { camera.styleAdjustment.palette }, set: { camera.setStyleAdjustment(palette: $0) }))
-                            .frame(height: 44)
+                        LabeledContent("Tone", value: String(Int(styles.value.tone)))
+                        LabeledContent("Warmth", value: String(Int(styles.value.color)))
+                        LabeledContent("Palette", value: String(Int(styles.value.palette)))
+                        CameraDial(value: Binding(get: { styles.value.palette }, set: { camera.setStyleAdjustment(palette: $0) }),
+                                   limits: 0...100, label: "Palette", start: "minus", end: "plus")
                     }.monospacedDigit().frame(maxWidth: 160)
                 }
             }
         }
         .font(.subheadline.weight(.medium))
-        .padding(.horizontal, 18)
-        .frame(maxWidth: .infinity).frame(height: 266)
-        .background(.black)
+        .padding(.horizontal, 14)
+        .frame(maxWidth: .infinity).frame(height: 286)
+        .background(Color(white: 0.065), in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(.white.opacity(0.105)).allowsHitTesting(false) }
+        .padding(.horizontal, 8)
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: stylePage)
         .sensoryFeedback(.selection, trigger: stylePage)
         .sensoryFeedback(.selection, trigger: styles.preset)
@@ -1271,6 +1231,43 @@ private struct StyleEditor: View {
         .onDisappear { camera.editingStyles(false) }
     }
 
+}
+
+private struct StyleDial: View {
+    let title: String
+    @Binding var value: Double
+    let symbol: String
+    var limits: ClosedRange<Double> = 0...1
+
+    var body: some View {
+        VStack(spacing: 1) {
+            LabeledContent(title, value: value.formatted(.percent.precision(.fractionLength(0))))
+                .font(.footnote.weight(.medium).monospacedDigit())
+                .padding(.horizontal, 8)
+            CameraDial(value: $value, limits: limits, label: title, start: "minus", end: symbol)
+        }
+    }
+}
+
+private struct LookSymbol: View {
+    let title: String
+    let symbol: String
+    let active: Bool
+
+    var body: some View {
+        VStack(spacing: 5) {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(active ? Color.black : .white)
+                .frame(width: 44, height: 44)
+                .background(active ? Color.white : .white.opacity(0.1), in: Circle())
+            Text(title).font(.caption.weight(active ? .semibold : .regular))
+                .foregroundStyle(.white.opacity(active ? 1 : 0.72))
+                .lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(width: 64, height: 66)
+        .contentShape(Rectangle())
+    }
 }
 
 private struct StyleGridPad: View {
@@ -1333,23 +1330,7 @@ private struct PhotoStylePresetPicker: View {
                             // A direct tap always chooses this exact style.
                             select(preset)
                         } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: preset.compactSymbol)
-                                    .font(.system(size: 15, weight: .medium))
-                                Text(preset.compactTitle)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .frame(width: 66, height: 54)
-                            .foregroundStyle(isSelected ? Color.black : Color.primary)
-                            .background(
-                                isSelected ? CamProTheme.accent.opacity(0.78) : Color.white.opacity(0.09),
-                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            )
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    .stroke(Color.white.opacity(isSelected ? 0.42 : 0.18), lineWidth: 0.7)
-                            }
+                            LookSymbol(title: preset.compactTitle, symbol: preset.compactSymbol, active: isSelected)
                         }
                         .buttonStyle(CameraPressStyle())
                         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1427,126 +1408,120 @@ private struct CinematicLensPresetButton: View {
     let isSelected: Bool
     let action: () -> Void
 
-    var symbol: String {
-        switch effect {
-        case .off: return "circle.slash"
-        case .classic: return "camera.aperture"
-        case .portrait: return "person.crop.circle"
-        case .anamorphic: return "rectangle.ratio.16.to.9"
-        case .dream: return "sparkles"
-        case .prime: return "viewfinder"
-        case .mist: return "sun.haze"
-        case .swirl: return "tornado"
-        }
-    }
-
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 16, weight: .medium))
+            VStack(spacing: 4) {
+                LensGlass(effect: effect).frame(width: 42, height: 42)
+                    .padding(3)
+                    .overlay(Circle().strokeBorder(.white.opacity(isSelected ? 1 : 0.18), lineWidth: isSelected ? 2 : 1))
                 Text(effect.rawValue)
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .lineLimit(1)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(.white.opacity(isSelected ? 1 : 0.74))
+                    .lineLimit(1).minimumScaleFactor(0.8)
             }
-            .foregroundStyle(isSelected ? Color.black : Color.primary)
-            .frame(width: effect == .anamorphic ? 88 : 62, height: 58)
-            .background(
-                isSelected ? CamProTheme.accent.opacity(0.74) : Color.white.opacity(0.08),
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.white.opacity(isSelected ? 0.44 : 0.16), lineWidth: 0.7)
-            }
+            .frame(width: effect == .anamorphic ? 86 : 62, height: 70)
+            .contentShape(Rectangle())
         }
         .buttonStyle(CameraPressStyle())
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityHint(effect.detail)
     }
 }
 
-private struct PaletteSlider: View {
-    @Binding var value: Double
+// Small optical diagrams drawn at control size. No camera-frame snapshots or extra filter passes.
+private struct LensGlass: View {
+    let effect: CinematicLensEffect
 
     var body: some View {
-        GeometryReader { proxy in
-            let handleSize: CGFloat = 18
-            let travel = max(proxy.size.width - handleSize, 1)
-            let x = handleSize / 2 + travel * CGFloat(value / 100)
-
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [.black, .gray, .white],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .frame(height: 8)
-                    .overlay(Capsule().stroke(Color.white.opacity(0.34), lineWidth: 0.7))
-                    .shadow(color: .white.opacity(0.34), radius: 4)
-
-                Circle()
-                    .fill(.white)
-                    .frame(width: handleSize, height: handleSize)
-                    .overlay(Circle().stroke(Color.black.opacity(0.16), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.24), radius: 3, y: 1)
-                    .offset(x: x - handleSize / 2)
+        ZStack {
+            Circle().fill(Color(white: 0.08))
+            if effect == .off {
+                Image(systemName: "circle.slash").font(.title3)
+            } else {
+                Circle().fill(RadialGradient(colors: [.black, Color(white: 0.32), .black],
+                                             center: .center, startRadius: 6, endRadius: 21))
+                blades
+                Ellipse().fill(.black)
+                    .frame(width: effect == .anamorphic ? 11 : pupil, height: pupil)
+                Circle().trim(from: 0.55, to: 0.75).stroke(.white.opacity(0.64), lineWidth: 1.5)
+                    .padding(4)
+                if effect == .anamorphic {
+                    Capsule().fill(LinearGradient(colors: [.clear, .white, .clear], startPoint: .leading, endPoint: .trailing))
+                        .frame(height: 1.5)
+                } else if effect == .dream || effect == .mist {
+                    Circle().fill(RadialGradient(colors: [.white.opacity(effect == .dream ? 0.8 : 0.52), .clear],
+                                                 center: .topLeading, startRadius: 1, endRadius: 40))
+                }
             }
-            .frame(height: proxy.size.height)
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        value = min(max(Double((gesture.location.x - handleSize / 2) / travel) * 100, 0), 100)
-                    }
-            )
         }
-        .frame(height: 44)
-        .accessibilityLabel("Palette intensity")
-        .accessibilityValue("\(Int(value)) percent")
-        .accessibilityAdjustableAction { direction in
-            switch direction {
-            case .increment: value = min(value + 5, 100)
-            case .decrement: value = max(value - 5, 0)
-            @unknown default: break
+        .accessibilityHidden(true)
+    }
+
+    private var pupil: CGFloat {
+        switch effect {
+        case .portrait, .dream, .anamorphic: return 25
+        case .prime: return 10
+        default: return 17
+        }
+    }
+
+    private var blades: some View {
+        Canvas { context, size in
+            let count = effect == .swirl ? 13 : (effect == .classic ? 6 : 9)
+            context.translateBy(x: size.width / 2, y: size.height / 2)
+            for _ in 0..<count {
+                var path = Path()
+                path.move(to: CGPoint(x: 0, y: -pupil / 2))
+                path.addQuadCurve(to: CGPoint(x: 15, y: -9),
+                                  control: CGPoint(x: effect == .swirl ? 19 : 8, y: -16))
+                context.stroke(path, with: .color(.white.opacity(0.36)), lineWidth: 0.75)
+                context.rotate(by: .degrees(360 / Double(count)))
             }
         }
     }
 }
 
-private struct CameraControlDetail<Content: View>: View {
+private struct CameraControlDetailprivate struct CameraControlDetail<Content: View>: View {
     let title: String
-    var width: CGFloat = 332
+    var width: CGFloat = 354
     let onClose: () -> Void
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Spacer()
+            HStack(spacing: 8) {
+                Text(title).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
                 Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 44, height: 44)
-                        .camProGlass(Circle())
+                    Image(systemName: "checkmark").font(.subheadline.bold())
+                        .foregroundStyle(.black).frame(width: 32, height: 32)
+                        .background(.white, in: Circle())
+                        .frame(width: 44, height: 44).contentShape(Circle())
                 }
                 .buttonStyle(CameraPressStyle())
-                .accessibilityLabel("Close controls")
+                .accessibilityLabel("Done")
             }
             content()
         }
         .padding(.horizontal, 16)
-        .padding(.bottom, 12)
-        .padding(.top, 4)
+        .padding(.top, 6).padding(.bottom, 16)
         .frame(maxWidth: width)
-        .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .camProGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
+        .cameraPanel()
+        .padding(.bottom, 8)
+    }
+}
+
+private struct ActionGlyph: View {
+    let symbol: String
+    var selected = false
+    var body: some View {
+        Image(systemName: symbol)
+            .symbolRenderingMode(.monochrome)
+            .foregroundStyle(selected ? Color.black : Color.white)
+            .frame(width: 36, height: 36)
+            .background(selected ? Color.white : .clear, in: Circle())
+            .frame(width: 44, height: 44).contentShape(Circle())
+            .animation(.snappy(duration: 0.2), value: selected)
     }
 }
 
@@ -1562,6 +1537,13 @@ private struct CameraGlassGroup<Content: View>: View {
 }
 
 private extension View {
+    func cameraPanel() -> some View {
+        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
+        return self.background(.black.opacity(0.62), in: shape)
+            .camProGlass(shape)
+            .overlay { shape.strokeBorder(.white.opacity(0.12), lineWidth: 0.75).allowsHitTesting(false) }
+    }
+
     @ViewBuilder
     func camProGlass<S: Shape>(_ shape: S) -> some View {
         if #available(iOS 26.0, *) {
@@ -1620,14 +1602,14 @@ private struct CropGuides: View {
 }
 
 /// An absolute scale with the same touch area and adjustment steps for every camera control.
-private struct CameraDial: View {
+struct CameraDial: View {
     @Binding var value: Double
     let limits: ClosedRange<Double>
     let label: String
     let start: String
     let end: String
 
-    private var span: Double { limits.upperBound - limits.lowerBound }
+    private var span: Double { max(0.000001, limits.upperBound - limits.lowerBound) }
     private var fraction: Double { min(1, max(0, (value - limits.lowerBound) / span)) }
 
     var body: some View {
@@ -1641,9 +1623,9 @@ private struct CameraDial: View {
                         let x = 6 + travel * CGFloat(index) / 40
                         let rect = CGRect(x: x - 0.75, y: (size.height-height)/2, width: 1.5, height: height)
                         context.fill(Path(roundedRect: rect, cornerRadius: 0.75),
-                                     with: .color(.white.opacity(index.isMultiple(of: 5) ? 0.7 : 0.32)))
+                                     with: .color(.white.opacity(Double(index) / 40 <= fraction ? 0.78 : (index.isMultiple(of: 5) ? 0.42 : 0.19))))
                     }
-                    let indicator = CGRect(x: 4 + travel * fraction, y: 6, width: 4, height: size.height-12)
+                    let indicator = CGRect(x: 4 + travel * fraction, y: 8, width: 4, height: size.height-16)
                     context.fill(Path(roundedRect: indicator, cornerRadius: 2), with: .color(CamProTheme.accent))
                 }
                 .contentShape(Rectangle())
@@ -1656,9 +1638,9 @@ private struct CameraDial: View {
             Image(systemName: end).frame(width: 20)
         }
         .font(.system(size: 14, weight: .medium))
-        .frame(height: 48)
+        .frame(height: 44)
         .padding(.horizontal, 12)
-        .background(.black.opacity(0.24), in: Capsule())
+        .background(.white.opacity(0.075), in: Capsule())
         .accessibilityElement(children: .ignore)
         .sensoryFeedback(.selection, trigger: Int(fraction * 10))
         .accessibilityLabel(label)

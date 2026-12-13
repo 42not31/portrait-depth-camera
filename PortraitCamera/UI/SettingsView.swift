@@ -8,72 +8,68 @@ struct SettingsView: View {
     @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
 
+    private var version: String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return "\(version)  (\(build))"
+    }
+
+    private func option(_ title: String, _ symbol: String, _ binding: Binding<Bool>) -> some View {
+        Toggle(isOn: binding) { Label(title, systemImage: symbol) }
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section("Appearance") {
-                    Toggle("Minimal controls", isOn: $minimal)
-                }
-                Section {
-                    Toggle("Low power preview", isOn: $economical)
-                    Toggle("Low-light noise reduction", isOn: $camera.lowLight)
-                    Toggle("Prioritize quality over speed", isOn: $camera.preferQuality)
-                    Toggle("Editable Live Photo styles", isOn: $camera.styleLiveMotion)
-                } header: {
-                    Text("Capture")
-                } footer: {
-                    Text("Live Photos use 1× and 4:3. Editable styles add video processing time. Switching to Live resets the in-camera look.")
-                }
-                Section {
-                    Toggle("Mirror front camera", isOn: $settings.mirrorFrontCamera)
-                    Toggle("Show focus reticle", isOn: $settings.showFocusReticle)
-                    Toggle("Show framing grid", isOn: $settings.showGrid)
-                    Toggle("Keep screen awake while open", isOn: $settings.keepScreenAwake)
-                } header: {
-                    Text("CAMERA")
-                }
-
-                Section {
-                    Toggle("Apple photo metadata", isOn: $settings.includeApplePhotoMetadata)
-                    Toggle("Depth data", isOn: $settings.includeDepthData)
-                    Toggle("Portrait effects matte", isOn: $settings.includePortraitMatte)
-                    Toggle("Semantic mattes", isOn: $settings.includeSemanticMattes)
-                } header: {
-                    Text("APPLE PHOTO DATA")
-                } footer: {
-                    Text("These options add supported depth, portrait, and semantic layers to HEIF photos when the camera provides them.")
-                }
-
-                Section {
-                    Picker("Menu appearance", selection: $settings.menuDisplayStyle) {
+                Section("Viewfinder") {
+                    option("Minimal controls", "viewfinder", $minimal)
+                    Picker(selection: $settings.menuDisplayStyle) {
                         ForEach(MenuDisplayStyle.allCases) { style in
                             Text(style.title).tag(style)
                         }
-                    }
-                } header: {
-                    Text("MENU")
+                    } label: { Label("Control labels", systemImage: "circle.grid.3x3") }
+                    option("Grid", "grid", $settings.showGrid)
+                    option("Focus reticle", "scope", $settings.showFocusReticle)
+                    option("Keep screen awake", "sun.max", $settings.keepScreenAwake)
                 }
-
                 Section {
-                    LabeledContent("App", value: "CamPro 2.0.2")
-                    LabeledContent("Developer", value: "Abhijeet Mitra")
-                    LabeledContent(
-                        "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 65"
-                    )
+                    option("Mirror selfies", "arrow.left.and.right.righttriangle.left.righttriangle.right", $settings.mirrorFrontCamera)
+                    option("Low power preview", "battery.75percent", $economical)
+                    option("Reduce low-light noise", "moon.stars", $camera.lowLight)
+                    option("Prioritize photo quality", "camera.aperture", $camera.preferQuality)
+                    option("Editable Live Photo styles", "livephoto", $camera.styleLiveMotion)
                 } header: {
-                    Text("ABOUT")
+                    Text("Capture")
+                } footer: {
+                    Text("Live Photos use 1× at 4:3 and reset the current look. Editable styles take longer to save.")
+                }
+                Section {
+                    option("Apple metadata", "info.circle", $settings.includeApplePhotoMetadata)
+                    option("Depth data", "square.3.layers.3d", $settings.includeDepthData)
+                    option("Portrait matte", "person.crop.square", $settings.includePortraitMatte)
+                    option("Semantic mattes", "square.on.square.dashed", $settings.includeSemanticMattes)
+                } header: {
+                    Text("Photo data")
+                } footer: {
+                    Text("Depth data lets Cinema separate the subject from the background on supported cameras.")
+                }
+                Section("About") {
+                    LabeledContent("CamPro", value: version)
+                    LabeledContent("Developer", value: "Abhijeet Mitra")
                 }
             }
+            .listStyle(.insetGrouped)
+            .toggleStyle(SwitchToggleStyle(tint: Color(white: 0.53)))
             .scrollContentBackground(.hidden)
             .background(Color.black.ignoresSafeArea())
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
-                        .foregroundStyle(CamProTheme.accent)
+                    Button { dismiss() } label: {
+                        Image(systemName: "checkmark").fontWeight(.semibold)
+                    }.accessibilityLabel("Done")
                 }
             }
             .onAppear {

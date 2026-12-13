@@ -174,19 +174,32 @@ struct LUTStudio: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack {
-                Button(maker ? "Library" : "Create") {
+            HStack(spacing: 8) {
+                Button {
                     grade = styles.value.cube?.recipe ?? Grade()
                     maker.toggle()
+                } label: {
+                    Label(maker ? "Library" : "Create", systemImage: maker ? "square.stack" : "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 16).frame(height: 40)
+                        .background(.white, in: Capsule()).frame(height: 44)
                 }
-                Spacer()
-                Button("Import") { importing = true }
-                Spacer()
-                Button("Save") { name = ""; naming = true }
+                Spacer(minLength: 0)
+                HStack(spacing: 0) {
+                    Button { importing = true } label: {
+                        Image(systemName: "square.and.arrow.down").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Import LUT")
+                    Button { name = ""; naming = true } label: {
+                        Image(systemName: "bookmark").frame(width: 44, height: 44)
+                    }
                     .disabled(styles.value.cube == nil || styles.generating)
-                Spacer()
-                Button("Clear") { grade = Grade(); camera.setCube(nil) }
-            }.frame(minHeight: 44)
+                    .accessibilityLabel("Save LUT")
+                    Button { grade = Grade(); camera.setCube(nil) } label: {
+                        Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Clear LUT")
+                }.background(.white.opacity(0.09), in: Capsule())
+            }
             if busy { ProgressView() }
             else if maker {
                 gradeControls
@@ -233,9 +246,11 @@ struct LUTStudio: View {
             LabeledContent(styles.value.cube?.name ?? "Original",
                            value: styles.value.mix.formatted(.percent.precision(.fractionLength(0))))
                 .lineLimit(1)
-            Slider(value: Binding(get: { styles.value.mix }, set: { amount in
+            CameraDial(value: Binding(get: { styles.value.mix }, set: { amount in
                 camera.updateTexture { $0.mix = amount }
-            })).accessibilityLabel("LUT intensity").disabled(styles.value.cube == nil)
+            }), limits: 0...1, label: "LUT intensity", start: "minus", end: "plus")
+                .disabled(styles.value.cube == nil)
+                .opacity(styles.value.cube == nil ? 0.42 : 1)
         }
     }
 
@@ -254,10 +269,10 @@ struct LUTStudio: View {
             HStack {
                 Text(grade[keyPath: channel.path], format: .number.precision(.fractionLength(2)))
                     .monospacedDigit().frame(width: 56)
-                Slider(value: Binding(get: { grade[keyPath: channel.path] }, set: { amount in
+                CameraDial(value: Binding(get: { grade[keyPath: channel.path] }, set: { amount in
                     grade[keyPath: channel.path] = amount
                     camera.previewGrade(grade)
-                }), in: channel.range).accessibilityLabel(channel.rawValue)
+                }), limits: channel.range, label: channel.rawValue, start: "minus", end: "plus")
                 Button { grade[keyPath: channel.path] = Grade()[keyPath: channel.path]; camera.previewGrade(grade) } label: {
                     Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
                 }.accessibilityLabel("Reset " + channel.rawValue)
