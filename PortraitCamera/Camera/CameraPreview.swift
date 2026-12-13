@@ -202,9 +202,51 @@ final class EffectDisplay {
         }
     }
 
+    // These textures are owned by renderQueue. Upload once per selected cube.
+    private var loadedCube: ColorCube?
+    private var cubeTexture: MTLTexture?
+    private func lookup(_ cube: ColorCube?, device: MTLDevice) -> MTLTexture? {
+        if cube == loadedCube, let cubeTexture { return cubeTexture }
+        let n = cube?.size ?? 1
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rgba16Float
+        descriptor.width = n
+        descriptor.height = n
+        descriptor.depth = n
+        descriptor.storageMode = .shared
+        descriptor.usage = .shaderRead
+        guard let table = device.makeTexture(descriptor: descriptor) else { return nil }
+        if let cube {
+            guard cube.data.count == n * n * n * 16 else { return nil }
+            let halves = cube.data.withUnsafeBytes { raw in raw.bindMemory(to: Float.self).map { Float16($0) } }
+            halves.withUnsafeBytes { data in
+                table.replace(region: MTLRegionMake3D(0, 0, 0, n, n, n), mipmapLevel: 0, slice: 0,
+                              withBytes: data.baseAddress!, bytesPerRow: n * 8, bytesPerImage: n * n * 8)
+            }
+        }
+        loadedCube = cube
+        cubeTexture = table
+        return table
+    }
+
+    private func previewLights(_ buffer: CVPixelBuffer) -> [SIMD4<Float>] {
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return [] }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return [] }
+        let pixels = base.assumingMemoryBound(to: UInt8.self)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
+        let step = max(1, max(w, h) / 240)
+        return PointLights.find(width: w / step, height: h / step) { x, y in
+            pixels[(y * step + step / 2) * stride + x * step + step / 2]
+        }
+    }
+
     private func encode(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture,
                         command: MTLCommandBuffer) -> Bool {
-        guard let pipeline, let cache, !state.peaking, state.style.cube == nil,
+        guard let pipeline, let cache, !state.peaking,
+              let table = lookup(state.style.cube, device: target.device),
               CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
             return false
         }
@@ -222,15 +264,21 @@ final class EffectDisplay {
         let style = state.style
         let lens = CinematicLensEffect.allCases.firstIndex(of: state.lens) ?? 0
         let texture = SurfaceLook.allCases.firstIndex(of: style.look) ?? 0
-        let params = [
+        var params = [
             SIMD4<Float>(Float(state.zoom), Float(lens), Float(state.lensStrength), hd ? 1 : 0),
             SIMD4<Float>(Float(style.tone / 100), Float(style.color / 100), Float(style.palette), Float(style.highlights)),
-            SIMD4<Float>(Float(texture), Float(style.intensity), Float(style.grain), Float(style.vibrance))
+            SIMD4<Float>(Float(texture), Float(style.intensity), Float(style.grain), Float(style.vibrance)),
+            SIMD4<Float>(Float(style.mix), 0, 0, 0),
+            .zero, .zero, .zero
         ]
+        if state.lens == .anamorphic {
+            for (i, point) in previewLights(buffer).enumerated() { params[4 + i] = point }
+        }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(y, index: 0)
         encoder.setTexture(uv, index: 1)
         encoder.setTexture(target, index: 2)
+        encoder.setTexture(table, index: 3)
         params.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 0) }
         encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
                                 threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
@@ -281,4 +329,32 @@ struct EffectSurface: UIViewRepresentable {
     }
 
     func updateUIView(_ view: Surface, context: Context) {}
+}
+
+// Require a compact bright core surrounded on all sides by darker pixels.
+// This excludes large white surfaces and high-contrast edges.
+enum PointLights {
+    static func find(width: Int, height: Int, sample: (Int, Int) -> UInt8) -> [SIMD4<Float>] {
+        guard min(width, height) > 12 else { return [] }
+        var lights: [SIMD4<Float>] = []
+        for y in 5..<(height - 5) {
+            for x in 5..<(width - 5) {
+                let peak = Int(sample(x, y))
+                guard peak > 242 else { continue }
+                let surround = max(sample(x - 5, y), sample(x + 5, y), sample(x, y - 5), sample(x, y + 5),
+                                   sample(x - 4, y - 4), sample(x + 4, y - 4), sample(x - 4, y + 4), sample(x + 4, y + 4))
+                guard surround < 145 else { continue }
+                let core = Int(sample(x - 1, y)) + Int(sample(x + 1, y)) + Int(sample(x, y - 1)) + Int(sample(x, y + 1))
+                guard core > 490 else { continue }
+                let strength = Float(peak - 242) / 13 * Float(160 - Int(surround)) / 160
+                let point = SIMD4<Float>((Float(x) + 0.5) / Float(width), (Float(y) + 0.5) / Float(height), strength, 0)
+                if let index = lights.firstIndex(where: { abs($0.x - point.x) < 0.045 && abs($0.y - point.y) < 0.045 }) {
+                    if lights[index].z < strength { lights[index] = point }
+                } else {
+                    lights.append(point)
+                }
+            }
+        }
+        return Array(lights.sorted { $0.z > $1.z }.prefix(3))
+    }
 }

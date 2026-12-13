@@ -16,6 +16,7 @@ float3 readPixel(texture2d<float> y, texture2d<float> uv, float2 p, bool rec709)
 kernel void cameraPreview(texture2d<float> y [[texture(0)]],
                           texture2d<float> uv [[texture(1)]],
                           texture2d<float, access::write> outImage [[texture(2)]],
+                          texture3d<float> lut [[texture(3)]],
                           constant float4 *args [[buffer(0)]],
                           uint2 gid [[thread_position_in_grid]]) {
     float2 dst(outImage.get_width(), outImage.get_height());
@@ -45,7 +46,15 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     switch (lens) {
         case 1: optical = (mix(float3(luma), rgb, 0.88f) - 0.5f) * 1.12f + 0.5f - r * 0.06f; break;
         case 2: optical *= float3(1.045,1,0.95) * (1 - r * 0.14f); break;
-        case 3: optical = mix(float3(luma), rgb, 0.97f) * (1 - r * 0.055f); break;
+        case 3:
+            optical = mix(float3(luma), rgb, 0.97f) * (1 - r * 0.055f);
+            for (int i = 4; i < 7; ++i) {
+                if (args[i].z <= 0) continue;
+                float2 delta = (p - args[i].xy) * src;
+                float falloff = saturate(1.0f - length(delta * float2(1, 47.6)) / (src.x * 0.19f));
+                optical += float3(0.04, 0.18, 0.4) * args[i].z * falloff * (1 - optical);
+            }
+            break;
         case 4: optical += max(nearby - 0.38f, 0.0f) * 0.38f; break;
         case 5: optical += (rgb - nearby) * 0.34f - r * 0.04f; break;
         case 6: optical += float3(0.16,0.095,0.06) * smoothstep(0.72f,1.0f,nearby.g); break;
@@ -63,6 +72,11 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     rgb -= args[1].w * 0.18f * rgb * rgb;
     float spread = max(rgb.r,max(rgb.g,rgb.b)) - min(rgb.r,min(rgb.g,rgb.b));
     rgb += args[2].w * (rgb - dot(rgb,weights)) * (1 - saturate(spread));
+    float n = float(lut.get_width());
+    if (n > 1 && args[3].x > 0) {
+        float3 coords = (saturate(rgb) * (n - 1) + 0.5f) / n;
+        rgb = mix(rgb, lut.sample(linearSampler, coords).rgb, args[3].x);
+    }
     float amount = args[2].y;
     if (textureMode == 1) rgb += (dot(nearby,weights) - luma) * (0.48f * amount);
     if (textureMode == 2) rgb += max(nearby - 0.45f,0.0f) * (0.4f * amount);

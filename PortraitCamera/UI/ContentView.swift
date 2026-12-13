@@ -16,6 +16,14 @@ struct ContentView: View {
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
     @AppStorage("cameraMinimal") private var minimal = false
+    @Environment(\.verticalSizeClass) private var heightClass
+    private var landscape: Bool { heightClass == .compact }
+    private var insetControls: Bool { wide && !landscape }
+    private var panelOpen: Bool { isMenuOpen || activeMenuItem != nil }
+    private var displayOrientation: AVCaptureVideoOrientation {
+        guard landscape else { return .portrait }
+        return camera.videoOrientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
+    }
     private var wide: Bool { camera.captureMode == .photo && camera.photoAspectRatio == .sixteenNine && !editing }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var accent: Color { .white }
@@ -60,8 +68,12 @@ struct ContentView: View {
     }
 
     private var previewAspectRatio: CGFloat {
-        guard camera.captureMode == .photo else { return 3.0 / 4.0 }
-        return 1 / camera.photoAspectRatio.value
+        let ratio = camera.captureMode == .photo ? camera.photoAspectRatio.value : 4.0 / 3.0
+        return landscape ? ratio : 1 / ratio
+    }
+
+    private func ratioTitle(_ ratio: PhotoAspectRatio) -> String {
+        landscape && ratio == .sixteenNine ? "16:9" : ratio.title
     }
 
     private var previewLayoutKey: String {
@@ -95,13 +107,20 @@ struct ContentView: View {
             && camera.manualFocusAvailable
     }
 
+    private var topControls: some View {
+        CameraGlassGroup { toolbar }
+            .frame(height: 48)
+            .padding(.horizontal, 14)
+            .disabled(!camera.isRunning || camera.configuring || camera.isCapturing || remaining > 0)
+    }
+
+    private var cameraLayout: AnyLayout {
+        landscape ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 8))
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            CameraGlassGroup { toolbar }
-                .zIndex(2)
-                .frame(height: 48)
-                .padding(.horizontal, 14)
-                .disabled(!camera.isRunning || camera.configuring || camera.isCapturing || remaining > 0)
+        cameraLayout {
+            if !wide && !landscape { topControls }
             previewSurface
                 .overlay {
                     if remaining > 0 {
@@ -117,22 +136,36 @@ struct ContentView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if isMenuOpen {
-                        controlMenu.padding(.bottom, wide ? 112 : 0).transition(.scale(scale: 0.94, anchor: .bottom))
+                        controlMenu.padding(.bottom, insetControls ? 96 : 0).transition(.scale(scale: 0.94, anchor: .bottom))
                     } else if activeMenuItem != nil && !editing {
-                        activeControlDetail.padding(.bottom, wide ? 112 : 0).transition(.move(edge: .bottom))
+                        activeControlDetail.padding(.bottom, insetControls ? 96 : 0).transition(.move(edge: .bottom))
                     }
                 }
                 .clipped()
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: activeMenuItem)
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: isMenuOpen)
-                .padding(.top, wide ? -56 : 0)
-                .padding(.bottom, wide ? -106 : 0)
+                .overlay(alignment: .top) {
+                    if (wide || landscape) && (!landscape || !panelOpen || editing) {
+                        topControls.padding(.top, 6)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if insetControls {
+                        wideShutter
+                    } else if landscape && !panelOpen {
+                        modePicker.padding(.bottom, 6).disabled(camera.configuring || camera.isCapturing || remaining > 0)
+                    }
+                }
             bottomControlSystem
                 .zIndex(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize(horizontal: landscape, vertical: !landscape)
                 .disabled(!camera.isRunning || camera.configuring || camera.isCapturing)
         }
         .padding(.vertical, 4)
+        .onChange(of: displayOrientation, initial: true) { _, orientation in
+            focusPoint = nil
+            camera.orientPreview(orientation)
+        }
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(accent)
@@ -226,7 +259,7 @@ struct ContentView: View {
                     session: camera.session,
                     zoomFactor: camera.zoomFactor,
                     deviceZoomFactor: camera.deviceZoomFactor,
-                    videoOrientation: .portrait,
+                    videoOrientation: displayOrientation,
                     isMirrored: camera.isUsingFrontCamera && settings.mirrorFrontCamera,
                     onTap: { viewPoint, devicePoint in
                         guard !camera.manualControlsEnabled else { return }
@@ -239,18 +272,18 @@ struct ContentView: View {
                     },
                 )
                 .frame(width: previewWidth, height: previewHeight)
-                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
                 .overlay {
                     if camera.showsEffects {
                         EffectSurface(display: camera.effectDisplay)
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
                             .frame(width: previewWidth, height: previewHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
                             .allowsHitTesting(false)
                     }
                 }
                 .scaleEffect(loupe && activeMenuItem == .focus ? 3 : 1)
-                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
                 .overlay {
                     if !editing && horizon && scenePhase == .active && !showSettings {
                         HorizonGuide().allowsHitTesting(false)
@@ -282,11 +315,12 @@ struct ContentView: View {
                         }
                     }
                     .padding(12)
-                    .padding(.bottom, wide ? 110 : 0)
+                    .padding(.bottom, insetControls ? 142 : (landscape ? 54 : 0))
+                    .opacity(panelOpen ? 0 : 1).allowsHitTesting(false)
                 }
                 .overlay(alignment: .topLeading) {
                     if camera.meter && !camera.livePhotosEnabled && !editing {
-                        ExposureGraph(camera: camera).padding(.leading, 12).padding(.top, wide ? 62 : 12)
+                        ExposureGraph(camera: camera).padding(.leading, 12).padding(.top, wide || landscape ? 62 : 12)
                             .allowsHitTesting(false)
                     }
                 }
@@ -320,6 +354,27 @@ struct ContentView: View {
                 Button { camera.resetStyleAdjustment() } label: {
                     Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
                 }.camProGlass(Circle()).accessibilityLabel("Reset styles")
+            } else if wide {
+                Spacer()
+                guideMenu
+                if !camera.customExposure {
+                    Button { performMenuAction(.flash) } label: {
+                        Image(systemName: flashSymbol).frame(width: 44, height: 44)
+                    }.accessibilityLabel("Flash " + camera.photoFlashMode.title)
+                }
+                Menu {
+                    ForEach(PhotoAspectRatio.allCases) { ratio in
+                        Button(ratioTitle(ratio)) { camera.setPhotoAspectRatio(ratio) }
+                    }
+                } label: {
+                    Text(ratioTitle(.sixteenNine)).font(.subheadline.weight(.semibold)).frame(minWidth: 48, minHeight: 44)
+                }
+                Button { performMenuAction(.style) } label: {
+                    Image(systemName: camera.styleAdjustment.isNeutral ? "swatchpalette" : "swatchpalette.fill")
+                        .frame(width: 44, height: 44)
+                }.accessibilityLabel("Styles")
+                if timerSeconds > 0 || interval > 0 { Image(systemName: "timer") }
+                Spacer()
             } else {
                 guideMenu
                 if !minimal && camera.captureMode == .photo && !camera.livePhotosEnabled {
@@ -353,6 +408,14 @@ struct ContentView: View {
                     }.camProGlass(Circle()).accessibilityLabel("Styles")
                 }
             }
+        }
+    }
+
+    private var flashSymbol: String {
+        switch camera.photoFlashMode {
+        case .off: return "bolt.slash"
+        case .on: return "bolt.fill"
+        case .auto: return "bolt.badge.automatic"
         }
     }
 
@@ -420,12 +483,56 @@ struct ContentView: View {
         Color.black.opacity(showCaptureFeedback ? 0.32 : 0).ignoresSafeArea().allowsHitTesting(false)
     }
 
+    private var wideShutter: some View {
+        VStack(spacing: 8) {
+            if !panelOpen {
+                HStack(spacing: 6) {
+                    if !camera.isUsingFrontCamera && !camera.autoPortrait && camera.cinematicLensEffect == .off {
+                        let alternate: PhotoLens = camera.photoLens == .wide ? .ultraWide : .wide
+                        Button(alternate.title) { camera.setPhotoLens(alternate) }
+                            .frame(width: 48, height: 48)
+                    }
+                    zoomButton
+                }
+                .font(.subheadline.weight(.semibold))
+                .background(.black.opacity(0.36), in: Capsule())
+                .disabled(remaining > 0)
+            }
+            ZStack {
+                shutterButton
+                HStack { Spacer(); menuButton.disabled(remaining > 0) }
+                    .padding(.horizontal, 26)
+            }.frame(height: 78)
+        }
+        .padding(.bottom, 8)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.32)], startPoint: .top, endPoint: .bottom).allowsHitTesting(false))
+        .disabled(!camera.isRunning || camera.configuring || camera.isCapturing)
+    }
+
     @ViewBuilder
     private var bottomControlSystem: some View {
         if editing {
             StyleEditor(camera: camera, styles: camera.styles)
+                .frame(width: landscape ? 354 : nil)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
+            if landscape {
+                VStack(spacing: 7) {
+                    latestPhotoButton.disabled(remaining > 0)
+                    zoomButton.disabled(remaining > 0 || camera.livePhotosEnabled)
+                    shutterButton
+                    menuButton.disabled(remaining > 0)
+                    rotateCameraButton.disabled(remaining > 0)
+                }.frame(width: 88)
+            } else if insetControls {
+                HStack {
+                    latestPhotoButton
+                    Spacer()
+                    modePicker
+                    Spacer()
+                    rotateCameraButton
+                }.padding(.horizontal, 20).frame(height: 54).disabled(remaining > 0)
+            } else {
             VStack(spacing: 4) {
                 modePicker.disabled(remaining > 0)
                 HStack(spacing: 0) {
@@ -445,6 +552,7 @@ struct ContentView: View {
                 .padding(.horizontal, 8)
             }
             .padding(.bottom, 6)
+            }
         }
     }
 
@@ -732,7 +840,7 @@ struct ContentView: View {
         CameraControlDetail(title: "Aspect Ratio", onClose: { closeActiveControl() }) {
             HStack(spacing: 7) {
                 ForEach(PhotoAspectRatio.allCases) { ratio in
-                    choiceButton(ratio.title, isSelected: camera.photoAspectRatio == ratio) {
+                    choiceButton(ratioTitle(ratio), isSelected: camera.photoAspectRatio == ratio) {
                         withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
                             camera.setPhotoAspectRatio(ratio)
                         }
@@ -837,7 +945,7 @@ struct ContentView: View {
         case .lens:
             return camera.photoLens.title
         case .aspectRatio:
-            return camera.photoAspectRatio.title
+            return ratioTitle(camera.photoAspectRatio)
         case .flash:
             return camera.customExposure ? "Off" : camera.photoFlashMode.title
         case .exposure:

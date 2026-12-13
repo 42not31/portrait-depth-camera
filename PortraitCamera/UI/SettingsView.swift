@@ -16,6 +16,7 @@ struct SettingsView: View {
                 }
                 Section {
                     Toggle("Low power preview", isOn: $economical)
+                    Toggle("Low-light noise reduction", isOn: $camera.lowLight)
                     Toggle("Prioritize quality over speed", isOn: $camera.preferQuality)
                     Toggle("Editable Live Photo styles", isOn: $camera.styleLiveMotion)
                 } header: {
@@ -54,11 +55,11 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("App", value: "CamPro 2.0")
+                    LabeledContent("App", value: "CamPro 2.0.1")
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 63"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 64"
                     )
                 } header: {
                     Text("ABOUT")
