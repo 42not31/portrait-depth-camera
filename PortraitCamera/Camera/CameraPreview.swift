@@ -230,22 +230,41 @@ final class EffectDisplay {
         return table
     }
 
-    private func previewLights(_ buffer: CVPixelBuffer) -> [SIMD4<Float>] {
+    // Refresh only the light positions at 10 Hz. Color and flare strength still
+    // follow every frame. Measure the visible crop so off-screen lights stay out.
+    private var lastScan = -Double.infinity
+    private var scanRect = CGRect.zero
+    private var detected = [SIMD4<Float>]()
+
+    private func previewLights(_ buffer: CVPixelBuffer, target: MTLTexture, zoom: CGFloat) -> [SIMD4<Float>] {
+        let width = CGFloat(CVPixelBufferGetWidthOfPlane(buffer, 0))
+        let height = CGFloat(CVPixelBufferGetHeightOfPlane(buffer, 0))
+        let scale = max(CGFloat(target.width) / width, CGFloat(target.height) / height) * zoom
+        let w = CGFloat(target.width) / scale, h = CGFloat(target.height) / scale
+        let rect = CGRect(x: (width - w) / 2, y: (height - h) / 2, width: w, height: h)
+        let now = CACurrentMediaTime()
+        if rect == scanRect && now - lastScan < 0.095 { return detected }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return [] }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) else { return [] }
         let pixels = base.assumingMemoryBound(to: UInt8.self)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-        let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0)
-        let step = max(1, max(w, h) / 240)
-        return PointLights.find(width: w / step, height: h / step) { x, y in
-            pixels[(y * step + step / 2) * stride + x * step + step / 2]
+        let step = max(1, max(w, h) / 320)
+        let cols = Int(w / step), rows = Int(h / step)
+        let dx = w / CGFloat(max(1, cols)), dy = h / CGFloat(max(1, rows))
+        detected = PointLights.find(width: cols, height: rows) { x, y in
+            let i = Int(rect.minX + (CGFloat(x) + 0.5) * dx)
+            let j = Int(rect.minY + (CGFloat(y) + 0.5) * dy)
+            return pixels[j * stride + i]
         }
+        scanRect = rect
+        lastScan = now
+        return detected
     }
 
     private func encode(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture,
                         command: MTLCommandBuffer) -> Bool {
-        guard let pipeline, let cache, !state.peaking,
+        guard let pipeline, let cache, !state.hidden,
               let table = lookup(state.style.cube, device: target.device),
               CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else {
             return false
@@ -268,11 +287,19 @@ final class EffectDisplay {
             SIMD4<Float>(Float(state.zoom), Float(lens), Float(state.lensStrength), hd ? 1 : 0),
             SIMD4<Float>(Float(style.tone / 100), Float(style.color / 100), Float(style.palette), Float(style.highlights)),
             SIMD4<Float>(Float(texture), Float(style.intensity), Float(style.grain), Float(style.vibrance)),
-            SIMD4<Float>(Float(style.mix), 0, 0, 0),
+            SIMD4<Float>(Float(style.mix), state.peaking ? 1 : 0, 0, 0),
             .zero, .zero, .zero
         ]
         if state.lens == .anamorphic {
-            for (i, point) in previewLights(buffer).enumerated() { params[4 + i] = point }
+            switch state.flareMode {
+            case .auto:
+                let lights = previewLights(buffer, target: target, zoom: state.zoom)
+                for (i, point) in lights.prefix(2).enumerated() { params[4 + i] = point }
+            case .tap:
+                let x = state.mirrored ? 1 - state.flarePoint.x : state.flarePoint.x
+                params[4] = SIMD4(Float(x), Float(state.flarePoint.y), 1, 0)
+            case .off: break
+            }
         }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(y, index: 0)
@@ -304,13 +331,15 @@ final class EffectDisplay {
 
 struct EffectSurface: UIViewRepresentable {
     let display: EffectDisplay
+    let limit: CGFloat
 
     final class Surface: UIView {
         var output: CAMetalLayer?
+        var limit: CGFloat = 704
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let output, bounds.width > 0, bounds.height > 0 else { return }
-            let scale = min(2, 704 / max(bounds.width, bounds.height))
+            let scale = min(2, limit / max(bounds.width, bounds.height))
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             output.frame = bounds
@@ -323,16 +352,21 @@ struct EffectSurface: UIViewRepresentable {
     func makeUIView(context: Context) -> Surface {
         let view = Surface()
         view.isOpaque = false
+        view.limit = limit
         view.output = display.layer
         view.layer.addSublayer(display.layer)
         return view
     }
 
-    func updateUIView(_ view: Surface, context: Context) {}
+    func updateUIView(_ view: Surface, context: Context) {
+        guard view.limit != limit else { return }
+        view.limit = limit
+        view.setNeedsLayout()
+    }
 }
 
-// Require a compact bright core surrounded on all sides by darker pixels.
-// This excludes large white surfaces and high-contrast edges.
+// Compare the peak with a ring, allowing reflected highlights without
+// mistaking an entire bright wall or shirt for a light source.
 enum PointLights {
     static func find(width: Int, height: Int, sample: (Int, Int) -> UInt8) -> [SIMD4<Float>] {
         guard min(width, height) > 12 else { return [] }
@@ -340,21 +374,29 @@ enum PointLights {
         for y in 5..<(height - 5) {
             for x in 5..<(width - 5) {
                 let peak = Int(sample(x, y))
-                guard peak > 242 else { continue }
-                let surround = max(sample(x - 5, y), sample(x + 5, y), sample(x, y - 5), sample(x, y + 5),
-                                   sample(x - 4, y - 4), sample(x + 4, y - 4), sample(x - 4, y + 4), sample(x + 4, y + 4))
-                guard surround < 145 else { continue }
-                let core = Int(sample(x - 1, y)) + Int(sample(x + 1, y)) + Int(sample(x, y - 1)) + Int(sample(x, y + 1))
-                guard core > 490 else { continue }
-                let strength = Float(peak - 242) / 13 * Float(160 - Int(surround)) / 160
+                guard peak >= 218 else { continue }
+                let ceiling = peak - 24
+                let a = Int(sample(x - 5, y)), b = Int(sample(x + 5, y))
+                guard a < ceiling, b < ceiling else { continue }
+                let c = Int(sample(x, y - 5)), d = Int(sample(x, y + 5))
+                guard c < ceiling, d < ceiling else { continue }
+                let e = Int(sample(x - 4, y - 4)), f = Int(sample(x + 4, y - 4))
+                let g = Int(sample(x - 4, y + 4)), h = Int(sample(x + 4, y + 4))
+                guard max(e, f, g, h) < ceiling else { continue }
+                let contrast = peak - (a + b + c + d + e + f + g + h) / 8
+                guard contrast >= 135 else { continue }
+                let strength = min(1, Float(contrast - 90) / 120)
                 let point = SIMD4<Float>((Float(x) + 0.5) / Float(width), (Float(y) + 0.5) / Float(height), strength, 0)
-                if let index = lights.firstIndex(where: { abs($0.x - point.x) < 0.045 && abs($0.y - point.y) < 0.045 }) {
+                if let index = lights.firstIndex(where: { abs($0.y - point.y) * Float(height) < 10 }) {
                     if lights[index].z < strength { lights[index] = point }
-                } else {
+                } else if lights.count < 2 {
                     lights.append(point)
+                } else {
+                    let weaker = lights[0].z < lights[1].z ? 0 : 1
+                    if strength > lights[weaker].z { lights[weaker] = point }
                 }
             }
         }
-        return Array(lights.sorted { $0.z > $1.z }.prefix(3))
+        return lights
     }
 }

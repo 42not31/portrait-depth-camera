@@ -24,7 +24,7 @@ struct ContentView: View {
         guard landscape else { return .portrait }
         return camera.videoOrientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
     }
-    private var wide: Bool { camera.captureMode == .photo && camera.photoAspectRatio == .sixteenNine && !editing }
+    private var wide: Bool { camera.photoAspectRatio == .sixteenNine && !editing }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var accent: Color { .white }
     private var editing: Bool { activeMenuItem == .style }
@@ -68,7 +68,7 @@ struct ContentView: View {
     }
 
     private var previewAspectRatio: CGFloat {
-        let ratio = camera.captureMode == .photo ? camera.photoAspectRatio.value : 4.0 / 3.0
+        let ratio = camera.photoAspectRatio.value
         return landscape ? ratio : 1 / ratio
     }
 
@@ -82,13 +82,12 @@ struct ContentView: View {
 
     private var visibleMenuItems: [CameraMenuItem] {
         if camera.livePhotosEnabled { return [.flash, .settings] }
-        if camera.isUsingFrontCamera {
-            return camera.captureMode == .photo
-                ? (camera.customExposure ? [.aspectRatio, .exposure, .style, .settings] : [.aspectRatio, .flash, .exposure, .style, .settings])
-                : [.flash, .exposure, .style, .settings]
+        if camera.captureMode == .portrait {
+            return [.zoom, .aspectRatio, .flash, .exposure, .style, .cinematic, .settings]
         }
-        guard camera.captureMode == .photo else {
-            return [.zoom, .flash, .exposure, .style, .settings]
+        if camera.isUsingFrontCamera {
+            return camera.customExposure ? [.aspectRatio, .exposure, .style, .cinematic, .settings]
+                : [.aspectRatio, .flash, .exposure, .style, .cinematic, .settings]
         }
         var items: [CameraMenuItem] = []
         if isFocusSupported {
@@ -262,6 +261,10 @@ struct ContentView: View {
                     videoOrientation: displayOrientation,
                     isMirrored: camera.isUsingFrontCamera && settings.mirrorFrontCamera,
                     onTap: { viewPoint, devicePoint in
+                        if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap,
+                           previewWidth > 0, previewHeight > 0 {
+                            camera.flarePoint = CGPoint(x: viewPoint.x / previewWidth, y: viewPoint.y / previewHeight)
+                        }
                         guard !camera.manualControlsEnabled else { return }
                         camera.focus(at: devicePoint)
                         focusPoint = viewPoint
@@ -275,7 +278,7 @@ struct ContentView: View {
                 .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
                 .overlay {
                     if camera.showsEffects {
-                        EffectSurface(display: camera.effectDisplay)
+                        EffectSurface(display: camera.effectDisplay, limit: camera.captureMode == .portrait ? 544 : 704)
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
                             .frame(width: previewWidth, height: previewHeight)
                             .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
@@ -377,7 +380,7 @@ struct ContentView: View {
                 Spacer()
             } else {
                 guideMenu
-                if !minimal && camera.captureMode == .photo && !camera.livePhotosEnabled {
+                if !minimal && !camera.livePhotosEnabled {
                     Menu {
                         ForEach(PhotoAspectRatio.allCases) { ratio in
                             Button(ratio.title) { camera.setPhotoAspectRatio(ratio) }
@@ -420,6 +423,10 @@ struct ContentView: View {
     }
 
     private var pipelineBadge: String? {
+        if camera.cinematicLensEffect != .off {
+            let suffix = camera.hideGrade ? " · ON SAVE" : (camera.depthCaptureAvailable && camera.includeDepthData ? "" : " · LOOK ONLY")
+            return camera.cinematicLensEffect.rawValue.uppercased() + suffix
+        }
         guard camera.captureMode == .photo else { return nil }
         if camera.customExposure {
             return "ISO \(Int(camera.isoValue))  ·  1/\(Int(camera.shutterRate.rounded())) s"
@@ -427,9 +434,6 @@ struct ContentView: View {
         if camera.rawEnabled && camera.rawAvailable { return "RAW + PHOTO" }
         if camera.livePhotosEnabled { return camera.liveFramingAvailable ? "LIVE" : "LIVE UNAVAILABLE" }
         if camera.autoPortrait { return camera.depthCaptureAvailable && camera.includeDepthData ? "AUTO DEPTH" : "DEPTH UNAVAILABLE" }
-        if camera.cinematicLensEffect != .off {
-            return camera.cinematicLensEffect.rawValue.uppercased() + (camera.depthCaptureAvailable && camera.includeDepthData ? "" : " · LOOK ONLY")
-        }
         return nil
     }
 
@@ -487,7 +491,7 @@ struct ContentView: View {
         VStack(spacing: 8) {
             if !panelOpen {
                 HStack(spacing: 6) {
-                    if !camera.isUsingFrontCamera && !camera.autoPortrait && camera.cinematicLensEffect == .off {
+                    if camera.captureMode == .photo && !camera.isUsingFrontCamera && !camera.autoPortrait && camera.cinematicLensEffect == .off {
                         let alternate: PhotoLens = camera.photoLens == .wide ? .ultraWide : .wide
                         Button(alternate.title) { camera.setPhotoLens(alternate) }
                             .frame(width: 48, height: 48)
@@ -905,10 +909,18 @@ struct ContentView: View {
                 CameraDial(value: $camera.lensStrength, limits: 0.1...1, label: "Lens strength",
                            start: "circle", end: "circle.fill")
             }
-            Text(camera.cinematicLensEffect.detail)
-                .font(.footnote)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(Color.primary.opacity(0.62))
+            if camera.cinematicLensEffect == .anamorphic {
+                Picker("Blue flare", selection: $camera.flareMode) {
+                    Text("Auto").tag(FlareMode.auto)
+                    Text("Tap to place").tag(FlareMode.tap)
+                    Text("No flare").tag(FlareMode.off)
+                }.pickerStyle(.segmented)
+            } else {
+                Text(camera.cinematicLensEffect.detail)
+                    .font(.footnote)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 

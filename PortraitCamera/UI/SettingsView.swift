@@ -55,11 +55,11 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("App", value: "CamPro 2.0.1")
+                    LabeledContent("App", value: "CamPro 2.0.2")
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 64"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 65"
                     )
                 } header: {
                     Text("ABOUT")

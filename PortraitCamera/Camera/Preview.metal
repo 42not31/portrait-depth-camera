@@ -11,7 +11,7 @@ float3 readPixel(texture2d<float> y, texture2d<float> uv, float2 p, bool rec709)
     return saturate(l + c.x * blue + c.y * red);
 }
 
-// The camera delivers portrait-oriented, full-range bi-planar frames.
+// The camera delivers display-oriented, full-range bi-planar frames.
 // All parameters change independently of the compiled pipeline.
 kernel void cameraPreview(texture2d<float> y [[texture(0)]],
                           texture2d<float> uv [[texture(1)]],
@@ -44,21 +44,25 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     float r = smoothstep(0.04f, 0.48f, dot(view, view));
     float3 optical = rgb;
     switch (lens) {
-        case 1: optical = (mix(float3(luma), rgb, 0.88f) - 0.5f) * 1.12f + 0.5f - r * 0.06f; break;
-        case 2: optical *= float3(1.045,1,0.95) * (1 - r * 0.14f); break;
-        case 3:
-            optical = mix(float3(luma), rgb, 0.97f) * (1 - r * 0.055f);
-            for (int i = 4; i < 7; ++i) {
+        case 1: optical = (mix(float3(luma), rgb, 0.74f) - 0.5f) * 1.18f + 0.5f - r * 0.08f; break;
+        case 2: optical *= float3(1.09,1,0.88) * (1 - r * 0.17f); break;
+        case 3: {
+            float3 cool = mix(float3(luma), rgb, 0.86f);
+            optical = sqrt(cool * cool * float3(1.02,0.99,0.96) + float3(0,0.009,0.026)) * (1 - r * 0.19f);
+            for (int i = 4; i < 6; ++i) {
                 if (args[i].z <= 0) continue;
-                float2 delta = (p - args[i].xy) * src;
-                float falloff = saturate(1.0f - length(delta * float2(1, 47.6)) / (src.x * 0.19f));
-                optical += float3(0.04, 0.18, 0.4) * args[i].z * falloff * (1 - optical);
+                float2 delta = (view + 0.5f - args[i].xy) * dst;
+                float core = saturate(1.0f - length(delta / float2(dst.x * 0.36f, max(1.5f, dst.x * 0.0028f))));
+                float halo = saturate(1.0f - length(delta / (dst.x * float2(0.21, 0.011))));
+                float3 streak = float3(0.035,0.25,0.92) * args[i].z * (core + 0.18f * halo);
+                optical = sqrt(saturate(optical * optical + streak * (1 - optical * optical)));
             }
             break;
-        case 4: optical += max(nearby - 0.38f, 0.0f) * 0.38f; break;
-        case 5: optical += (rgb - nearby) * 0.34f - r * 0.04f; break;
-        case 6: optical += float3(0.16,0.095,0.06) * smoothstep(0.72f,1.0f,nearby.g); break;
-        case 7: optical = mix(float3(luma), rgb, 0.89f) * (1 - r * 0.21f); break;
+        }
+        case 4: optical += max(nearby - 0.32f, 0.0f) * 0.5f; break;
+        case 5: optical += (rgb - nearby) * 0.64f - r * 0.09f; break;
+        case 6: optical += float3(0.23,0.14,0.09) * smoothstep(0.64f,1.0f,nearby.g); break;
+        case 7: optical = mix(float3(luma), rgb, 0.82f) * (1 - r * 0.35f); break;
     }
     rgb = mix(rgb, optical, args[0].z);
     float tone = args[1].x;
@@ -85,6 +89,12 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     if (args[2].z > 0) {
         float noise = fract(52.982f * fract(dot(float2(gid), float2(0.06711,0.00584)))) - 0.5f;
         rgb += noise * args[2].z * 0.14f * (1 - abs(2 * luma - 1));
+    }
+    if (args[3].y > 0) {
+        float2 stepUV = span / dst;
+        float dx = y.sample(linearSampler, p + float2(stepUV.x,0)).r - y.sample(linearSampler, p - float2(stepUV.x,0)).r;
+        float dy = y.sample(linearSampler, p + float2(0,stepUV.y)).r - y.sample(linearSampler, p - float2(0,stepUV.y)).r;
+        rgb = mix(rgb, float3(1), smoothstep(0.16f, 0.38f, length(float2(dx,dy))));
     }
     outImage.write(float4(saturate(rgb),1),gid);
 }
