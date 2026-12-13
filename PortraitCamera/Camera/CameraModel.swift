@@ -14,6 +14,9 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
     case portrait = "Portrait"
     case anamorphic = "Anamorphic"
     case dream = "Dream"
+    case prime = "Prime"
+    case mist = "Mist"
+    case swirl = "Petzval"
 
     var id: String { rawValue }
 
@@ -25,6 +28,9 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
         case .portrait: return 13
         case .anamorphic: return 18
         case .dream: return 22
+        case .prime: return 8
+        case .mist: return 12
+        case .swirl: return 15
         }
     }
 
@@ -35,6 +41,9 @@ enum CinematicLensEffect: String, CaseIterable, Identifiable {
         case .portrait: return "Warm skin tones and a soft vignette"
         case .anamorphic: return "Horizontal light streaks and oval background blur"
         case .dream: return "Diffused highlights and a luminous finish"
+        case .prime: return "Crisp fine detail with gentle corner falloff"
+        case .mist: return "Warm diffusion around bright light sources"
+        case .swirl: return "Radial falloff with swirling background highlights on depth capture"
         }
     }
 }
@@ -57,6 +66,8 @@ struct PhotoStyleAdjustment: Equatable {
     var look: SurfaceLook = .standard
     var intensity: Double = 0.5
     var grain: Double = 0
+    var highlights: Double = 0
+    var vibrance: Double = 0
     var tone: Double = 0       // -100...100, shadow/highlight balance
     var color: Double = 0      // -100...100, warm/cool tint
     var palette: Double = 50   // 0...100, hue rotation (50 = neutral)
@@ -64,24 +75,80 @@ struct PhotoStyleAdjustment: Equatable {
     static let neutral = PhotoStyleAdjustment()
 
     var isNeutral: Bool {
-        (cube == nil || mix == 0) && (look == .standard || intensity == 0) && grain == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
+        (cube == nil || mix == 0) && (look == .standard || intensity == 0) && grain == 0 && highlights == 0 && vibrance == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
+    }
+}
+
+// Only the editor observes continuous adjustments. The camera view updates when the effect surface changes.
+final class StyleSession: ObservableObject {
+    @Published var value = PhotoStyleAdjustment()
+    @Published var preset: CameraModel.PhotoStylePreset?
+    @Published var generating = false
+    var generation: Task<Void, Never>?
+
+    func cancelGeneration() {
+        generation?.cancel()
+        generation = nil
+        if generating { generating = false }
+    }
+}
+
+private struct PreviewState {
+    var style = PhotoStyleAdjustment()
+    var lens: CinematicLensEffect = .off
+    var lensStrength = 0.75
+    var zoom: CGFloat = 1
+    var editing = false
+    var live = false
+    var comparing = false
+    var hidden = false
+    var peaking = false
+    var meter = false
+    var economy = false
+    var eyes = true
+    var manual = false
+    var warnings = true
+    var busy = false
+    var switching = false
+    var visible = false
+
+    var effects: Bool {
+        !live && !comparing && (peaking || (!hidden && (!style.isNeutral || lens != .off)))
     }
 }
 
 final class CameraModel: NSObject, ObservableObject {
+    private let previewLock = NSLock()
+    private var previewState = PreviewState()
+    private func updatePreview(_ change: (inout PreviewState) -> Void) {
+        previewLock.withLock { change(&previewState) }
+    }
+
+    func editingStyles(_ active: Bool) {
+        updatePreview { $0.editing = active }
+    }
+
     let session = AVCaptureSession()
 
     @Published private(set) var isConfigured = false
-    @Published private(set) var isRunning = false
-    @Published private(set) var isCapturing = false
-    @Published private(set) var zoomFactor: CGFloat = 1.0
+    @Published private(set) var isRunning = false {
+        didSet { updatePreview { $0.visible = isRunning } }
+    }
+    @Published private(set) var isCapturing = false {
+        didSet { updatePreview { $0.busy = isCapturing } }
+    }
+    @Published private(set) var zoomFactor: CGFloat = 1.0 {
+        didSet { updatePreview { $0.zoom = zoomFactor } }
+    }
     @Published private(set) var deviceZoomFactor: CGFloat = 1.0
     @Published private(set) var captureMode: CaptureMode = .portrait
     @Published private(set) var photoLens: PhotoLens = .wide
     @Published private(set) var photoFlashMode: PhotoFlashMode = .off
     @Published private(set) var photoAspectRatio: PhotoAspectRatio = .fourThree
     @Published private(set) var manualFocusAvailable = false
-    @Published private(set) var manualControlsEnabled = false
+    @Published private(set) var manualControlsEnabled = false {
+        didSet { updatePreview { $0.manual = manualControlsEnabled } }
+    }
     @Published private(set) var manualFocusPosition: Float = 0.5
     @Published private(set) var exposureBias: Float = 0.0
     @Published private(set) var videoOrientation: AVCaptureVideoOrientation = .portrait
@@ -94,9 +161,23 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var permissionDenied = false
     @Published var statusMessage: String?
     @Published private(set) var portraitAperture: CGFloat = 2.8
-    @Published private(set) var styleAdjustment = PhotoStyleAdjustment()
-    @Published private(set) var selectedPhotoStyle: PhotoStylePreset?
-    @Published private(set) var cinematicLensEffect: CinematicLensEffect = .off
+    let styles = StyleSession()
+    private(set) var styleAdjustment: PhotoStyleAdjustment {
+        get { styles.value }
+        set {
+            guard newValue != styles.value else { return }
+            if newValue.isNeutral != styles.value.isNeutral { objectWillChange.send() }
+            styles.value = newValue
+            updatePreview { $0.style = newValue }
+        }
+    }
+    private(set) var selectedPhotoStyle: PhotoStylePreset? {
+        get { styles.preset }
+        set { if styles.preset != newValue { styles.preset = newValue } }
+    }
+    @Published private(set) var cinematicLensEffect: CinematicLensEffect = .off {
+        didSet { updatePreview { $0.lens = cinematicLensEffect } }
+    }
     @Published var includeApplePhotoMetadata = true
     @Published var includeSemanticMattes = true
     @Published var includeDepthData = true
@@ -104,8 +185,12 @@ final class CameraModel: NSObject, ObservableObject {
 
     @Published private(set) var autoPortrait = false
     private var autoPortraitInput = false
-    @Published private(set) var livePhotosEnabled = false
-    @Published private(set) var configuring = false
+    @Published private(set) var livePhotosEnabled = false {
+        didSet { updatePreview { $0.live = livePhotosEnabled } }
+    }
+    @Published private(set) var configuring = false {
+        didSet { updatePreview { $0.switching = configuring } }
+    }
     @Published var preferQuality = false
     @Published var styleLiveMotion = false
     private var liveRequested = false
@@ -142,8 +227,9 @@ final class CameraModel: NSObject, ObservableObject {
                     self.autoPortrait = auto
                     self.livePhotosEnabled = live && available
                     self.cinematicLensEffect = effect
-                    if live {
+                    if live && available {
                         self.photoAspectRatio = .fourThree
+                        self.styles.cancelGeneration()
                         self.styleAdjustment = .neutral
                         self.selectedPhotoStyle = nil
                     }
@@ -176,21 +262,37 @@ final class CameraModel: NSObject, ObservableObject {
         liveSupported && captureMode == .photo && zoomFactor <= 1.01 && photoAspectRatio == .fourThree
             && styleAdjustment.isNeutral && cinematicLensEffect == .off
     }
-    @Published var eyeFocusEnabled = true
-    @Published var portraitWarningsEnabled = true
+    @Published var eyeFocusEnabled = true {
+        didSet { updatePreview { $0.eyes = eyeFocusEnabled } }
+    }
+    @Published var portraitWarningsEnabled = true {
+        didSet { updatePreview { $0.warnings = portraitWarningsEnabled } }
+    }
     @Published private(set) var portraitHint: String?
     let effectDisplay = EffectDisplay()
-    @Published var comparing = false
-    @Published var economical = false
+    @Published var comparing = false {
+        didSet { updatePreview { $0.comparing = comparing } }
+    }
+    @Published var economical = false {
+        didSet { updatePreview { $0.economy = economical } }
+    }
     var settingsVisible = false
-    @Published var lensStrength = 0.75
+    @Published var lensStrength = 0.75 {
+        didSet { updatePreview { $0.lensStrength = lensStrength } }
+    }
     private var shotStrength = 0.75
     private var shotVertical = false
     private let visionQueue = DispatchQueue(label: "camera.faces", qos: .utility)
     private let analysisSlot = DispatchSemaphore(value: 1)
-    @Published var hideGrade = false
-    @Published var peaking = false
-    @Published var meter = false
+    @Published var hideGrade = false {
+        didSet { updatePreview { $0.hidden = hideGrade } }
+    }
+    @Published var peaking = false {
+        didSet { updatePreview { $0.peaking = peaking } }
+    }
+    @Published var meter = false {
+        didSet { updatePreview { $0.meter = meter } }
+    }
     let readings = PassthroughSubject<[Int], Never>()
     private var lastMeter = -Double.infinity
 
@@ -211,7 +313,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     var showsEffects: Bool {
-        !livePhotosEnabled && !comparing && (peaking || (!hideGrade && (!styleAdjustment.isNeutral || cinematicLensEffect != .off)))
+        previewLock.withLock { previewState.effects }
     }
     private let guideOutput = AVCaptureVideoDataOutput()
     private let guideQueue = DispatchQueue(label: "camera.portrait-guides", qos: .userInitiated)
@@ -363,7 +465,9 @@ final class CameraModel: NSObject, ObservableObject {
         let requestedAspectRatio = photoAspectRatio
         let requestedFlashMode = photoFlashMode
         let requestedDepthAperture: CGFloat = portraitAperture
-        let requestedStyle: PhotoStyleAdjustment = styleAdjustment
+        let requestedStyle = styleAdjustment
+        let strength = lensStrength
+        let wantsRaw = rawEnabled
         // Cinematic Lens is available only in Photos mode.
         let requestedCinematicEffect = requestedMode == .photo ? cinematicLensEffect : .off
 
@@ -382,7 +486,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.captureInFlight = true
             self.pendingStill = nil
             self.pendingRaw = nil
-            self.requestedRaw = self.rawEnabled && requestedMode == .photo && !self.liveRequested
+            self.requestedRaw = wantsRaw && requestedMode == .photo && !self.liveRequested
                 && !self.autoPortraitInput && self.lensRecipe == .off && self.activeCameraPosition == .back
             self.captureWarning = nil
             self.styleThisMovie = self.styleLiveMotion
@@ -394,7 +498,7 @@ final class CameraModel: NSObject, ObservableObject {
             self.activeCaptureAperture = requestedDepthAperture
             self.activeCaptureStyle = requestedStyle
             self.activeCinematicLensEffect = requestedCinematicEffect
-            self.shotStrength = self.lensStrength
+            self.shotStrength = strength
             self.shotVertical = self.activeVideoOrientation == .portrait || self.activeVideoOrientation == .portraitUpsideDown
 
             self.captureSinglePhoto(
@@ -714,7 +818,19 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    func previewGrade(_ grade: Grade) {
+        styles.generation?.cancel()
+        if !styles.generating { styles.generating = true }
+        styles.generation = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(12)) } catch { return }
+            let cube = await Task.detached(priority: .userInitiated) { grade.cube() }.value
+            guard !Task.isCancelled, let self else { return }
+            self.setCube(cube)
+        }
+    }
+
     func setCube(_ cube: ColorCube?) {
+        styles.cancelGeneration()
         updateTexture {
             $0.cube = cube
             $0.mix = 1
@@ -742,6 +858,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     func resetStyleAdjustment() {
         DispatchQueue.main.async { [weak self] in
+            self?.styles.cancelGeneration()
             self?.styleAdjustment = .neutral
             self?.selectedPhotoStyle = nil
         }
@@ -788,6 +905,8 @@ final class CameraModel: NSObject, ObservableObject {
             adjusted.look = self.styleAdjustment.look
             adjusted.intensity = self.styleAdjustment.intensity
             adjusted.grain = self.styleAdjustment.grain
+            adjusted.highlights = self.styleAdjustment.highlights
+            adjusted.vibrance = self.styleAdjustment.vibrance
             self.styleAdjustment = adjusted
             self.selectedPhotoStyle = preset
         }
@@ -994,15 +1113,6 @@ final class CameraModel: NSObject, ObservableObject {
 
                 guard self.session.canAddOutput(self.photoOutput) else { throw CameraError.unavailable }
                 self.session.addOutput(self.photoOutput)
-                if self.session.canAddOutput(self.guideOutput) {
-                    self.session.addOutput(self.guideOutput)
-                    self.guideOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String:
-                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
-                    self.guideOutput.alwaysDiscardsLateVideoFrames = true
-                    self.guideOutput.setSampleBufferDelegate(self, queue: self.guideQueue)
-                }
-                self.applyVideoOrientation()
-                self.applyPhotoOutputMirroring()
                 self.photoOutput.maxPhotoQualityPrioritization = .quality
 
                 self.configurePhotoOutput(
@@ -1227,6 +1337,27 @@ final class CameraModel: NSObject, ObservableObject {
         let result: CIImage
         switch effect {
         case .off: return input
+        case .prime:
+            result = input.clampedToExtent()
+                .applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: max(0.7, size / 1050), kCIInputIntensityKey: 0.34])
+                .cropped(to: bounds)
+                .applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.38, kCIInputRadiusKey: 1.7])
+        case .swirl:
+            result = input.applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.45, kCIInputRadiusKey: 1.25])
+                .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.89])
+        case .mist:
+            let scale = min(1, 400 / max(bounds.width, bounds.height))
+            let down = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let glow = down.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 0, kCIInputContrastKey: 2.6, kCIInputBrightnessKey: -0.5
+            ]).applyingFilter("CIColorClamp").clampedToExtent().applyingGaussianBlur(sigma: 7)
+                .cropped(to: down.extent)
+                .applyingFilter("CIColorMatrix", parameters: [
+                    "inputRVector": CIVector(x: 0.31, y: 0, z: 0, w: 0),
+                    "inputGVector": CIVector(x: 0, y: 0.19, z: 0, w: 0),
+                    "inputBVector": CIVector(x: 0, y: 0, z: 0.12, w: 0)
+                ]).transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            result = glow.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: input])
         case .classic:
             result = input.applyingFilter("CIColorControls", parameters: [
                 kCIInputContrastKey: 1.12, kCIInputSaturationKey: 0.88
@@ -1313,8 +1444,21 @@ final class CameraModel: NSObject, ObservableObject {
         let oval = activeCinematicLensEffect == .anamorphic
         let upright = shotVertical
         let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.55 : 1, y: oval && !upright ? 0.55 : 1)
-        let background = input.transformed(by: squeeze).clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(radius)).transformed(by: squeeze.inverted())
+        let scale = min(1, 1280 / max(input.extent.width, input.extent.height))
+        let transform = squeeze.scaledBy(x: scale, y: scale)
+        let reduced = input.transformed(by: transform)
+        var defocus = reduced.clampedToExtent().applyingFilter("CIDiscBlur", parameters: [
+            kCIInputRadiusKey: max(0.5, radius * scale * 1.55)
+        ]).cropped(to: reduced.extent)
+        if activeCinematicLensEffect == .swirl {
+            let bounds = reduced.extent
+            defocus = defocus.clampedToExtent().applyingFilter("CITwirlDistortion", parameters: [
+                kCIInputCenterKey: CIVector(x: bounds.midX, y: bounds.midY),
+                kCIInputRadiusKey: max(bounds.width, bounds.height) * 0.65,
+                kCIInputAngleKey: 0.22 * shotStrength
+            ]).cropped(to: bounds)
+        }
+        let background = defocus.transformed(by: transform.inverted())
         let result = input.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputMaskImageKey: mask, kCIInputBackgroundImageKey: background
         ])
@@ -1328,7 +1472,7 @@ final class CameraModel: NSObject, ObservableObject {
         return ciContext.createCGImage(styled, from: source.extent) ?? image
     }
 
-    private func styleImage(_ adjustment: PhotoStyleAdjustment, source: CIImage) -> CIImage {
+    private func styleImage(_ adjustment: PhotoStyleAdjustment, source: CIImage, preview: Bool = false) -> CIImage {
         guard !adjustment.isNeutral else { return source }
         var output = source
         if abs(adjustment.tone) > 0.5, let curve = CIFilter(name: "CIToneCurve") {
@@ -1370,13 +1514,29 @@ final class CameraModel: NSObject, ObservableObject {
             if let matrixOutput = matrix.outputImage { output = matrixOutput }
         }
 
+        if adjustment.highlights > 0 {
+            let amount = adjustment.highlights
+            output = output.applyingFilter("CIToneCurve", parameters: [
+                "inputPoint0": CIVector(x: 0, y: 0), "inputPoint1": CIVector(x: 0.25, y: 0.25),
+                "inputPoint2": CIVector(x: 0.5, y: 0.5 - 0.025 * amount),
+                "inputPoint3": CIVector(x: 0.75, y: 0.75 - 0.09 * amount),
+                "inputPoint4": CIVector(x: 1, y: 1 - 0.18 * amount)
+            ])
+        }
+        if adjustment.vibrance != 0 && adjustment.palette != 0 {
+            output = output.applyingFilter("CIVibrance", parameters: ["inputAmount": adjustment.vibrance])
+        }
         if let cube = adjustment.cube { output = cube.apply(to: output, amount: adjustment.mix) }
         let bounds = output.extent
         let strength = adjustment.intensity
         switch adjustment.look {
         case .standard: break
         case .soft:
-            output = output.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": strength * 0.09, "inputSharpness": 0.15])
+            if preview {
+                output = output.clampedToExtent().applyingGaussianBlur(sigma: strength * 0.85).cropped(to: bounds)
+            } else {
+                output = output.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": strength * 0.09, "inputSharpness": 0.15])
+            }
         case .glow:
             output = output.clampedToExtent().applyingFilter("CIBloom", parameters: [kCIInputRadiusKey: bounds.width / 90, kCIInputIntensityKey: strength]).cropped(to: bounds)
         case .film:
@@ -1396,36 +1556,20 @@ final class CameraModel: NSObject, ObservableObject {
         return output.cropped(to: bounds)
     }
 
-    private func softwareZoomedFileData(
-        for photo: AVCapturePhoto,
-        factor: CGFloat,
-        includePortraitData: Bool,
-        aspectRatio: PhotoAspectRatio,
-        aperture: CGFloat,
-        styleAdjustment: PhotoStyleAdjustment
-    ) -> Data? {
-        guard factor > 1.01
-            || aspectRatio != .fourThree
-            || includePortraitData
-            || !styleAdjustment.isNeutral
-            || activeCinematicLensEffect != .off
-        else {
+    private func processedStill(_ photo: AVCapturePhoto) -> Data? {
+        let factor = activeCaptureZoomFactor
+        let portrait = activeCaptureMode == .portrait
+        let aspectRatio: PhotoAspectRatio = portrait ? .fourThree : activeCaptureAspectRatio
+        guard factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
             return photo.fileDataRepresentation()
         }
         guard let primaryImage = photo.cgImageRepresentation() else {
-            return includePortraitData
-                ? (portraitEnabledFileData(for: photo, aperture: aperture) ?? photo.fileDataRepresentation())
-                : photo.fileDataRepresentation()
+            captureWarning = "Saved original without effects"
+            return photo.fileDataRepresentation()
         }
 
         let sourceAspectRatio = CGFloat(primaryImage.width) / CGFloat(primaryImage.height)
-        // The primary image is landscape before its EXIF orientation is applied.
-        // Crop Portrait to the established 4:3 sensor frame and Photo to the
-        // selected sensor ratio, so an upright 9:16 Photo remains upright once
-        // Photos applies the capture orientation metadata.
-        let targetAspectRatio = includePortraitData
-            ? PhotoAspectRatio.fourThree.value
-            : aspectRatio.value
+        let targetAspectRatio = aspectRatio.value
         var cropWidth = 1.0
         var cropHeight = 1.0
         if sourceAspectRatio > targetAspectRatio {
@@ -1436,16 +1580,11 @@ final class CameraModel: NSObject, ObservableObject {
 
         let processedImage: CGImage
         if activeCinematicLensEffect != .off {
-            // Cinematic Lens takes priority in either capture mode. It uses the
-            // same delivered depth map and leaves the image untouched when the
-            // hardware could not provide depth for this photo.
             processedImage = cinematicDepthEffectImage(
                 from: primaryImage,
                 photo: photo,
                 effect: activeCinematicLensEffect
             )
-        } else if includePortraitData {
-            processedImage = depthEffectImage(from: primaryImage, photo: photo, aperture: aperture) ?? primaryImage
         } else {
             processedImage = primaryImage
         }
@@ -1469,11 +1608,24 @@ final class CameraModel: NSObject, ObservableObject {
         ).integral
 
         guard let croppedImage = processedImage.cropping(to: cropRect) else {
-            return includePortraitData
-                ? (portraitEnabledFileData(for: photo, aperture: aperture) ?? photo.fileDataRepresentation())
-                : photo.fileDataRepresentation()
+            captureWarning = "Saved original without crop"
+            return photo.fileDataRepresentation()
         }
-        let styledImage = applyStyleAdjustment(activeCaptureStyle, to: croppedImage)
+        let depthProcessedImage: CGImage
+        if portrait && factor >= 1.8, activeCaptureAperture < 15.95 {
+            let side = CGFloat(min(croppedImage.width, croppedImage.height))
+            let amount = min(1, (16 - activeCaptureAperture) / 14.6)
+            let radius = side * min(0.032, factor * 0.009) * amount
+            if let separated = separatedBackground(croppedImage, photo: photo, radius: radius, teleZoom: factor) {
+                depthProcessedImage = separated
+            } else {
+                depthProcessedImage = croppedImage
+                captureWarning = "Tele crop saved without simulated blur"
+            }
+        } else {
+            depthProcessedImage = croppedImage
+        }
+        let styledImage = applyStyleAdjustment(activeCaptureStyle, to: depthProcessedImage)
 
         var depthAuxiliaryInfo: (CFString, CFDictionary)?
         if let depth = photo.depthData {
@@ -1522,131 +1674,10 @@ final class CameraModel: NSObject, ObservableObject {
                 normalizedRect: normalizedCrop
             )
         ) else {
-            // Never discard a genuine Portrait capture merely because a
-            // derivative software crop could not be packaged on this OS.
-            return includePortraitData
-                ? (portraitEnabledFileData(for: photo, aperture: aperture) ?? photo.fileDataRepresentation())
-                : photo.fileDataRepresentation()
-        }
-        return croppedData
-    }
-
-    private func croppedPortraitFileData(
-        for photo: AVCapturePhoto,
-        factor: CGFloat,
-        styleAdjustment: PhotoStyleAdjustment,
-        cinematicLensEffect: CinematicLensEffect
-    ) -> Data? {
-        guard factor > 1.01 || !styleAdjustment.isNeutral || cinematicLensEffect != .off else {
-            return photo.fileDataRepresentation()
-        }
-
-        guard let primaryImage = photo.cgImageRepresentation() else {
-            return photo.fileDataRepresentation()
-        }
-
-        let sourceAspectRatio = CGFloat(primaryImage.width) / CGFloat(primaryImage.height)
-        let targetAspectRatio = PhotoAspectRatio.fourThree.value
-        var cropWidth = 1.0
-        var cropHeight = 1.0
-        if sourceAspectRatio > targetAspectRatio {
-            cropWidth = targetAspectRatio / sourceAspectRatio
-        } else if sourceAspectRatio < targetAspectRatio {
-            cropHeight = sourceAspectRatio / targetAspectRatio
-        }
-
-        let zoomScale = max(1.0 / factor, 0.05)
-        cropWidth *= zoomScale
-        cropHeight *= zoomScale
-        let normalizedCrop = CGRect(
-            x: (1.0 - cropWidth) / 2.0,
-            y: (1.0 - cropHeight) / 2.0,
-            width: cropWidth,
-            height: cropHeight
-        )
-        let cropRect = CGRect(
-            x: CGFloat(primaryImage.width) * normalizedCrop.minX,
-            y: CGFloat(primaryImage.height) * normalizedCrop.minY,
-            width: CGFloat(primaryImage.width) * normalizedCrop.width,
-            height: CGFloat(primaryImage.height) * normalizedCrop.height
-        ).integral
-
-        guard let croppedImage = primaryImage.cropping(to: cropRect) else {
-            return photo.fileDataRepresentation()
-        }
-        let depthProcessedImage: CGImage
-        if cinematicLensEffect != .off {
-            depthProcessedImage = cinematicDepthEffectImage(from: croppedImage, photo: photo, effect: cinematicLensEffect)
-        } else if factor >= 1.8, activeCaptureAperture < 15.95 {
-            let side = CGFloat(min(croppedImage.width, croppedImage.height))
-            let amount = min(1, (16 - activeCaptureAperture) / 14.6)
-            let radius = side * min(0.032, factor * 0.009) * amount
-            if let separated = separatedBackground(croppedImage, photo: photo, radius: radius, teleZoom: factor) {
-                depthProcessedImage = separated
-            } else {
-                depthProcessedImage = croppedImage
-                captureWarning = "Tele crop saved without simulated blur"
-            }
-        } else {
-            depthProcessedImage = croppedImage
-        }
-        let styledPortraitImage = applyStyleAdjustment(styleAdjustment, to: depthProcessedImage)
-
-        var depthAuxiliaryInfo: (CFString, CFDictionary)?
-        if let depth = photo.depthData {
-            var depthType: NSString?
-            if let originalInfo = depth.dictionaryRepresentation(forAuxiliaryDataType: &depthType),
-               let depthType {
-                depthAuxiliaryInfo = croppedAuxiliaryInfo(
-                    from: originalInfo,
-                    auxiliaryType: depthType,
-                    map: depth.depthDataMap,
-                    normalizedRect: normalizedCrop
-                )
-            }
-        }
-
-        var matteAuxiliaryInfo: (CFString, CFDictionary)?
-        if let matte = photo.portraitEffectsMatte {
-            var matteType: NSString?
-            if let originalInfo = matte.dictionaryRepresentation(forAuxiliaryDataType: &matteType),
-               let matteType {
-                matteAuxiliaryInfo = croppedAuxiliaryInfo(
-                    from: originalInfo,
-                    auxiliaryType: matteType,
-                    map: matte.mattingImage,
-                    normalizedRect: normalizedCrop
-                )
-            }
-        }
-
-        let outputMetadata = includeApplePhotoMetadata
-            ? portraitEnabledMetadata(
-                from: croppedMetadata(from: photo.metadata, width: styledPortraitImage.width, height: styledPortraitImage.height)
-            )
-            : croppedMetadata(from: photo.metadata, width: styledPortraitImage.width, height: styledPortraitImage.height)
-
-        guard let croppedData = packageImage(
-            styledPortraitImage,
-            metadata: outputMetadata,
-            depthAuxiliaryInfo: depthAuxiliaryInfo,
-            matteAuxiliaryInfo: matteAuxiliaryInfo,
-            semanticAuxiliaryInfo: semanticSegmentationAuxiliaryInfo(
-                for: photo,
-                normalizedRect: normalizedCrop
-            )
-        ) else {
-            // Never lose a genuine Portrait capture over a packaging
-            // failure — fall back to the native, uncropped file.
-            captureWarning = "Saved original Portrait without crop"
+            captureWarning = "Saved original without crop or effects"
             return photo.fileDataRepresentation()
         }
         return croppedData
-    }
-
-    private func depthEffectImage(from image: CGImage, photo: AVCapturePhoto, aperture: CGFloat) -> CGImage? {
-        guard aperture < 15.95 else { return nil }
-        return separatedBackground(image, photo: photo, radius: (16 - aperture) * 1.2)
     }
 
     private func depthImage(matching image: CIImage, from pixelBuffer: CVPixelBuffer, zoom: CGFloat = 1) -> CIImage {
@@ -1659,54 +1690,6 @@ final class CameraModel: NSObject, ObservableObject {
             .transformed(by: CGAffineTransform(translationX: image.extent.midX * (1 - zoom),
                                               y: image.extent.midY * (1 - zoom)))
             .cropped(to: image.extent)
-    }
-
-    private func portraitEnabledFileData(for photo: AVCapturePhoto, aperture: CGFloat) -> Data? {
-        guard let image = photo.cgImageRepresentation() else { return nil }
-        let outputImage = depthEffectImage(from: image, photo: photo, aperture: aperture) ?? image
-        let originalMetadata = photo.metadata
-        let originalMakerApple = originalMetadata[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any]
-        if originalMakerApple?["25"] != nil, aperture >= 15.95 {
-            return photo.fileDataRepresentation()
-        }
-        let metadata = includeApplePhotoMetadata
-            ? portraitEnabledMetadata(from: originalMetadata)
-            : originalMetadata
-
-        var depthAuxiliaryInfo: (CFString, CFDictionary)?
-        if let depth = photo.depthData {
-            var depthType: NSString?
-            if let originalInfo = depth.dictionaryRepresentation(forAuxiliaryDataType: &depthType),
-               let depthType {
-                depthAuxiliaryInfo = auxiliaryInfo(
-                    from: originalInfo,
-                    auxiliaryType: depthType,
-                    map: depth.depthDataMap
-                )
-            }
-        }
-
-        var matteAuxiliaryInfo: (CFString, CFDictionary)?
-        if let matte = photo.portraitEffectsMatte {
-            var matteType: NSString?
-            if let originalInfo = matte.dictionaryRepresentation(forAuxiliaryDataType: &matteType),
-               let matteType {
-                matteAuxiliaryInfo = auxiliaryInfo(
-                    from: originalInfo,
-                    auxiliaryType: matteType,
-                    map: matte.mattingImage
-                )
-            }
-        }
-
-        guard depthAuxiliaryInfo != nil || matteAuxiliaryInfo != nil else { return nil }
-        return packageImage(
-            outputImage,
-            metadata: metadata,
-            depthAuxiliaryInfo: depthAuxiliaryInfo,
-            matteAuxiliaryInfo: matteAuxiliaryInfo,
-            semanticAuxiliaryInfo: semanticSegmentationAuxiliaryInfo(for: photo)
-        )
     }
 
     private func auxiliaryInfo(
@@ -1941,34 +1924,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         if autoPortraitInput && activeCaptureMode == .photo && photo.depthData == nil {
             captureWarning = "Saved without depth"
         }
-        let zoom = activeCaptureZoomFactor
-        let includePortraitData = activeCaptureMode == .portrait
-
-        if includePortraitData {
-            // Crop to the selected zoom factor while preserving embedded
-            // depth/matte data for Photos. At 1x this returns the native
-            // AVFoundation representation unchanged (no crop needed).
-            guard let data = croppedPortraitFileData(
-                for: photo,
-                factor: zoom,
-                styleAdjustment: activeCaptureStyle,
-                cinematicLensEffect: activeCinematicLensEffect
-            ) else {
-                captureWarning = "Could not create the Portrait photo file"
-                return
-            }
-            pendingStill = data
-            return
-        }
-
-        guard let data = softwareZoomedFileData(
-            for: photo,
-            factor: zoom,
-            includePortraitData: false,
-            aspectRatio: activeCaptureAspectRatio,
-            aperture: activeCaptureAperture,
-            styleAdjustment: activeCaptureStyle
-        ) else {
+        guard let data = autoreleasepool(invoking: { processedStill(photo) }) else {
             captureWarning = "Could not create the photo file"
             return
         }
@@ -2056,40 +2012,45 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        guard showsEffects || meter || portraitWarningsEnabled || (eyeFocusEnabled && !manualControlsEnabled) else { return }
+        let state = previewLock.withLock { previewState }
+        guard state.visible, !state.switching, !state.live else { return }
+        let eyes = state.eyes && !state.manual
+        let warnings = state.warnings
+        guard state.effects || state.meter || warnings || eyes else { return }
         let now = CACurrentMediaTime()
         let thermal = ProcessInfo.processInfo.thermalState
-        let constrained = economical || thermal != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
         let hot = thermal == .serious || thermal == .critical
+        let constrained = state.economy || hot || ProcessInfo.processInfo.isLowPowerModeEnabled
         let interval = hot ? 1.0 / 10 : (constrained ? 1.0 / 15 : 1.0 / 30)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         let tick = timestamp.isFinite ? timestamp : now
-        if meter && !hot && !livePhotosEnabled && now - lastMeter > (constrained ? 0.6 : 0.2) {
+        if state.meter && !hot && !state.editing && now - lastMeter > (constrained ? 0.6 : 0.2) {
             lastMeter = now
             measure(buffer)
         }
-        if showsEffects && (tick < lastPreview || tick - lastPreview >= interval - 0.002) {
+        if state.effects && (tick < lastPreview || tick - lastPreview >= interval - 0.002) {
             lastPreview = tick
-            let full = CIImage(cvPixelBuffer: buffer)
-            let factor = max(1, zoomFactor / max(1, deviceZoomFactor))
-            let rect = full.extent.insetBy(dx: full.extent.width * (1 - 1/factor) / 2,
-                                           dy: full.extent.height * (1 - 1/factor) / 2)
-            let input = full.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
-            let scale = min(1, (hot ? 352 : (constrained ? 448 : 704)) / max(input.extent.width, input.extent.height))
-            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let display = hideGrade ? small : lensLook(small, effect: cinematicLensEffect, vertical: false, strength: lensStrength)
-            var result = hideGrade ? small : styleImage(styleAdjustment, source: display)
-            if peaking {
-                let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])
-                    .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0, "inputContrast": 4])
-                result = edges.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: small.extent)
+            effectDisplay.draw { [self] in
+                let full = CIImage(cvPixelBuffer: buffer)
+                let factor = max(1, state.zoom)
+                let rect = full.extent.insetBy(dx: full.extent.width * (1 - 1/factor) / 2,
+                                               dy: full.extent.height * (1 - 1/factor) / 2)
+                let input = full.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
+                let limit: CGFloat = hot ? 352 : (constrained ? 448 : (state.editing ? 576 : 704))
+                let scale = min(1, limit / max(input.extent.width, input.extent.height))
+                let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                let display = state.hidden ? small : lensLook(small, effect: state.lens, vertical: false, strength: state.lensStrength)
+                var result = state.hidden ? small : styleImage(state.style, source: display, preview: true)
+                if state.peaking {
+                    let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])
+                        .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0, "inputContrast": 4])
+                    result = edges.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: small.extent)
+                }
+                return result
             }
-            effectDisplay.draw(result)
         }
-        let eyes = eyeFocusEnabled && !manualControlsEnabled
-        let warnings = portraitWarningsEnabled
-        guard !isCapturing, !configuring, !hot, eyes || warnings,
-              now - lastAnalysis >= (constrained ? 1.3 : 0.5),
+        guard !state.busy, !state.editing, !hot, eyes || warnings,
+              now - lastAnalysis >= (constrained ? 1.5 : (state.effects ? 0.9 : 0.5)),
               analysisSlot.wait(timeout: .now()) == .success else { return }
         lastAnalysis = now
         visionQueue.async { [self] in
@@ -2099,14 +2060,9 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     private func analyze(_ buffer: CVPixelBuffer, output: AVCaptureOutput, eyes: Bool, warnings: Bool) {
-        let request = VNDetectFaceLandmarksRequest()
-
-        if eyes || warnings {
-            let requests: [VNRequest] = [request]
-            try? VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up, options: [:]).perform(requests)
-        }
-
-        let face = request.results?.max { $0.boundingBox.width < $1.boundingBox.width }
+        let request: VNImageBasedRequest = eyes ? VNDetectFaceLandmarksRequest() : VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up, options: [:]).perform([request])
+        let face = (request.results as? [VNFaceObservation])?.max { $0.boundingBox.width < $1.boundingBox.width }
         var hint: String?
         if let face {
             let box = face.boundingBox

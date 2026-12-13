@@ -6,6 +6,7 @@ struct ColorCube: Equatable {
     let name: String
     let size: Int
     let data: Data
+    var recipe: Grade? = nil
 
     func apply(to image: CIImage, amount: Double) -> CIImage {
         guard amount > 0, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return image }
@@ -35,9 +36,15 @@ struct ColorCube: Equatable {
               let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
               length < 20_000_000 else { throw CubeError.format }
         let text = try String(contentsOf: url, encoding: .utf8)
+        var recipe: Grade?
         var n = 0
         var values = [Float]()
         for line in text.split(whereSeparator: { $0.isNewline }) {
+            if line.hasPrefix("# CamPro2 "), line.count < 1024,
+               let bytes = Data(base64Encoded: String(line.dropFirst(10))),
+               let value = try? JSONDecoder().decode(Grade.self, from: bytes), value.valid {
+                recipe = value
+            }
             let fields = line.prefix(while: { $0 != "#" }).split(whereSeparator: { $0.isWhitespace })
             guard let key = fields.first else { continue }
             switch key {
@@ -62,7 +69,7 @@ struct ColorCube: Equatable {
         }
         guard n > 0, values.count == n*n*n*4 else { throw CubeError.format }
         return ColorCube(name: url.deletingPathExtension().lastPathComponent, size: n,
-                         data: values.withUnsafeBytes { Data($0) })
+                         data: values.withUnsafeBytes { Data($0) }, recipe: recipe)
     }
 
     static var folder: URL { URL.documentsDirectory.appending(path: "Looks", directoryHint: .isDirectory) }
@@ -75,6 +82,10 @@ struct ColorCube: Equatable {
         let url = Self.folder.appendingPathComponent(trimmed).appendingPathExtension("cube")
         guard !FileManager.default.fileExists(atPath: url.path) else { throw CubeError.name }
         var text = "LUT_3D_SIZE \(size)\n"
+        if let recipe {
+            let encoded = try JSONEncoder().encode(recipe).base64EncodedString()
+            text += "# CamPro2 \(encoded)\n"
+        }
         data.withUnsafeBytes { bytes in
             let floats = bytes.bindMemory(to: Float.self)
             for i in stride(from: 0, to: floats.count, by: 4) {
@@ -86,11 +97,19 @@ struct ColorCube: Equatable {
     }
 }
 
-struct Grade: Equatable {
+struct Grade: Equatable, Codable {
     var contrast = 1.0
     var saturation = 1.0
     var warmth = 0.0
     var lift = 0.0
+
+    var tint = 0.0
+    var shadows = 0.0
+    var highlights = 0.0
+
+    var valid: Bool {
+        GradeControl.allCases.allSatisfy { $0.range.contains(self[keyPath: $0.path]) }
+    }
 
     func cube() -> ColorCube {
         var values = [Float]()
@@ -102,18 +121,47 @@ struct Grade: Equatable {
                     let luma = rgb.x * 0.2126 + rgb.y * 0.7152 + rgb.z * 0.0722
                     let chroma = (rgb - luma) * saturation + luma
                     let adjusted = (chroma - 0.5) * contrast + 0.5 + lift * (1 - luma)
-                    let color = adjusted + SIMD3<Double>(warmth, 0, -warmth)
+                    let shadowWeight = (1 - luma) * (1 - luma)
+                    let temperature = warmth + shadows * shadowWeight + highlights * luma * luma
+                    let color = adjusted + SIMD3<Double>(temperature, -tint, -temperature)
                     for i in 0..<3 { values.append(Float(min(1, max(0, color[i])))) }
                     values.append(1)
                 }
             }
         }
-        return ColorCube(name: "Custom", size: 17, data: values.withUnsafeBytes { Data($0) })
+        return ColorCube(name: "Custom", size: 17, data: values.withUnsafeBytes { Data($0) }, recipe: self)
+    }
+}
+
+private enum GradeControl: String, CaseIterable {
+    case contrast = "Contrast", saturation = "Saturation", warmth = "Warmth", tint = "Tint"
+    case lift = "Fade", shadows = "Shadow warmth", highlights = "Highlight warmth"
+
+    var path: WritableKeyPath<Grade, Double> {
+        switch self {
+        case .contrast: return \.contrast
+        case .saturation: return \.saturation
+        case .warmth: return \.warmth
+        case .tint: return \.tint
+        case .lift: return \.lift
+        case .shadows: return \.shadows
+        case .highlights: return \.highlights
+        }
+    }
+
+    var range: ClosedRange<Double> {
+        switch self {
+        case .contrast: return 0.5...1.6
+        case .saturation: return 0...2
+        case .lift: return -0.15...0.3
+        default: return -0.2...0.2
+        }
     }
 }
 
 struct LUTStudio: View {
-    @ObservedObject var camera: CameraModel
+    let camera: CameraModel
+    @ObservedObject var styles: StyleSession
     @State private var importing = false
     @State private var naming = false
     @State private var name = ""
@@ -122,54 +170,33 @@ struct LUTStudio: View {
     @State private var problem: String?
     @State private var grade = Grade()
     @State private var maker = false
+    @State private var channel = GradeControl.contrast
 
     var body: some View {
         VStack(spacing: 8) {
             HStack {
-                Button { maker.toggle() } label: {
-                    Label(maker ? "Library" : "Make", systemImage: maker ? "books.vertical" : "slider.horizontal.3")
+                Button(maker ? "Library" : "Create") {
+                    grade = styles.value.cube?.recipe ?? Grade()
+                    maker.toggle()
                 }
                 Spacer()
                 Button("Import") { importing = true }
                 Spacer()
-                Button("Save") { name = ""; naming = true }.disabled(camera.styleAdjustment.cube == nil)
+                Button("Save") { name = ""; naming = true }
+                    .disabled(styles.value.cube == nil || styles.generating)
                 Spacer()
                 Button("Clear") { grade = Grade(); camera.setCube(nil) }
-            }
+            }.frame(minHeight: 44)
             if busy { ProgressView() }
             else if maker {
-                control("Contrast", $grade.contrast, 0.5...1.6)
-                control("Saturation", $grade.saturation, 0...2)
-                control("Warmth", $grade.warmth, -0.2...0.2)
-                control("Fade", $grade.lift, -0.15...0.3)
+                gradeControls
             } else {
-                if files.isEmpty {
-                    Text("Import a 3D .cube or tap Make to create a look.").foregroundStyle(.secondary)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack {
-                            ForEach(files, id: \.self) { url in
-                                let title = url.deletingPathExtension().lastPathComponent
-                                HStack {
-                                    Button(title) { read(url) }
-                                    ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                                }.padding(12).background(.thinMaterial, in: Capsule())
-                            }
-                        }
-                    }
-                }
-                Text(camera.styleAdjustment.cube?.name ?? "Original").lineLimit(1)
-                control("Mix", Binding(get: { camera.styleAdjustment.mix },
-                    set: { value in camera.updateTexture { $0.mix = value } }), 0...1)
+                library
             }
         }
-        .font(.footnote.weight(.medium))
+        .font(.subheadline.weight(.medium))
         .disabled(busy)
         .onAppear { refresh() }
-        .onChange(of: grade) { _, updated in
-            if updated != Grade() { camera.setCube(updated.cube()) }
-            else { camera.setCube(nil) }
-        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
             do { read(try result.get()) } catch { problem = error.localizedDescription }
         }
@@ -183,12 +210,71 @@ struct LUTStudio: View {
         } message: { Text(problem ?? "") }
     }
 
-    private func control(_ label: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
-        HStack {
-            Text(label).frame(width: 70, alignment: .leading)
-            Slider(value: value, in: range).accessibilityLabel(label)
-            Text(value.wrappedValue, format: .number.precision(.fractionLength(2))).monospacedDigit().frame(width: 45)
+    private var library: some View {
+        VStack(spacing: 10) {
+            if files.isEmpty {
+                Text("Create a look or import a .cube file.").foregroundStyle(.secondary)
+                    .frame(minHeight: 48)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(files, id: \.self) { url in
+                            let title = url.deletingPathExtension().lastPathComponent
+                            HStack(spacing: 0) {
+                                Button(title) { read(url) }.padding(.leading, 14).frame(minHeight: 44)
+                                ShareLink(item: url) {
+                                    Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+                                }.accessibilityLabel("Share " + title)
+                            }.background(.white.opacity(0.1), in: Capsule())
+                        }
+                    }
+                }
+            }
+            LabeledContent(styles.value.cube?.name ?? "Original",
+                           value: styles.value.mix.formatted(.percent.precision(.fractionLength(0))))
+                .lineLimit(1)
+            Slider(value: Binding(get: { styles.value.mix }, set: { amount in
+                camera.updateTexture { $0.mix = amount }
+            })).accessibilityLabel("LUT intensity").disabled(styles.value.cube == nil)
         }
+    }
+
+    private var gradeControls: some View {
+        VStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(GradeControl.allCases, id: \.self) { item in
+                        Button(item.rawValue) { channel = item }
+                            .padding(.horizontal, 14).frame(height: 44)
+                            .foregroundStyle(channel == item ? Color.black : .white)
+                            .background(channel == item ? Color.white : .white.opacity(0.1), in: Capsule())
+                    }
+                }
+            }
+            HStack {
+                Text(grade[keyPath: channel.path], format: .number.precision(.fractionLength(2)))
+                    .monospacedDigit().frame(width: 56)
+                Slider(value: Binding(get: { grade[keyPath: channel.path] }, set: { amount in
+                    grade[keyPath: channel.path] = amount
+                    camera.previewGrade(grade)
+                }), in: channel.range).accessibilityLabel(channel.rawValue)
+                Button { grade[keyPath: channel.path] = Grade()[keyPath: channel.path]; camera.previewGrade(grade) } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                }.accessibilityLabel("Reset " + channel.rawValue)
+            }
+            Menu("Starting look", systemImage: "wand.and.stars") {
+                Button("Daylight") { start(Grade(contrast: 1.06, saturation: 1.08, warmth: 0.015)) }
+                Button("Dusk") { start(Grade(contrast: 1.08, saturation: 0.87, lift: 0.04, shadows: -0.08, highlights: 0.1)) }
+                Button("Silver") { start(Grade(contrast: 1.18, saturation: 0, lift: 0.045)) }
+                Button("Neutral") { start(Grade()) }
+            }.frame(minHeight: 44)
+        }
+        .sensoryFeedback(.selection, trigger: channel)
+    }
+
+    private func start(_ value: Grade) {
+        grade = value
+        camera.previewGrade(value)
     }
 
     private func refresh() {
@@ -218,7 +304,7 @@ struct LUTStudio: View {
                 let url = try await Task.detached { try cube.save(as: title) }.value
                 refresh()
                 maker = false
-                camera.setCube(ColorCube(name: url.deletingPathExtension().lastPathComponent, size: cube.size, data: cube.data))
+                camera.setCube(ColorCube(name: url.deletingPathExtension().lastPathComponent, size: cube.size, data: cube.data, recipe: cube.recipe))
             } catch { problem = error.localizedDescription }
         }
     }

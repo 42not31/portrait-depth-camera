@@ -10,7 +10,6 @@ struct CameraPreview: UIViewRepresentable {
     let isMirrored: Bool
     let onTap: (CGPoint, CGPoint) -> Void
     var onZoomChanged: ((CGFloat) -> Void)? = nil
-    var onViewReady: ((PreviewView) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
@@ -22,7 +21,6 @@ struct CameraPreview: UIViewRepresentable {
             digitalZoom: max(1.0, zoomFactor / max(deviceZoomFactor, 1.0)),
             onZoomChanged: onZoomChanged
         )
-        onViewReady?(view)
         return view
     }
 
@@ -50,10 +48,6 @@ final class PreviewView: UIView {
 
     var onTap: ((CGPoint, CGPoint) -> Void)?
     var onZoomChanged: ((CGFloat) -> Void)?
-
-    var videoPreviewLayer: AVCaptureVideoPreviewLayer {
-        previewLayer
-    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -155,12 +149,6 @@ final class PreviewView: UIView {
         onTap?(viewPoint, devicePoint)
     }
 
-    func snapshotImage() -> UIImage? {
-        let renderer = UIGraphicsImageRenderer(bounds: bounds)
-        return renderer.image { context in
-            layer.render(in: context.cgContext)
-        }
-    }
 }
 
 import Metal
@@ -173,6 +161,7 @@ final class EffectDisplay {
     private let context: CIContext?
     private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
     private let slot = DispatchSemaphore(value: 1)
+    private let renderQueue = DispatchQueue(label: "camera.preview.render", qos: .userInitiated)
 
     init() {
         let device = MTLCreateSystemDefaultDevice()
@@ -188,12 +177,19 @@ final class EffectDisplay {
         layer.presentsWithTransaction = false
     }
 
-    func draw(_ input: CIImage) {
+    func draw(_ makeImage: @escaping () -> CIImage) {
         guard let context, let queue, slot.wait(timeout: .now()) == .success else { return }
+        renderQueue.async { [self] in
+            autoreleasepool { render(makeImage, context: context, queue: queue) }
+        }
+    }
+
+    private func render(_ makeImage: () -> CIImage, context: CIContext, queue: MTLCommandQueue) {
         guard let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
             slot.signal()
             return
         }
+        let input = makeImage()
         let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
         let scale = max(target.width / input.extent.width, target.height / input.extent.height)
         let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))

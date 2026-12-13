@@ -15,7 +15,6 @@ struct ContentView: View {
     @State private var isMenuOpen = false
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
-    @State private var stylePage = 0
     @AppStorage("cameraMinimal") private var minimal = false
     private var wide: Bool { camera.captureMode == .photo && camera.photoAspectRatio == .sixteenNine && !editing }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -73,7 +72,7 @@ struct ContentView: View {
         if camera.livePhotosEnabled { return [.flash, .settings] }
         if camera.isUsingFrontCamera {
             return camera.captureMode == .photo
-                ? [.aspectRatio, .flash, .exposure, .style, .settings]
+                ? (camera.customExposure ? [.aspectRatio, .exposure, .style, .settings] : [.aspectRatio, .flash, .exposure, .style, .settings])
                 : [.flash, .exposure, .style, .settings]
         }
         guard camera.captureMode == .photo else {
@@ -98,10 +97,10 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            toolbar
+            CameraGlassGroup { toolbar }
                 .zIndex(2)
                 .frame(height: 48)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
                 .disabled(!camera.isRunning || camera.configuring || camera.isCapturing || remaining > 0)
             previewSurface
                 .overlay {
@@ -118,9 +117,9 @@ struct ContentView: View {
                 }
                 .overlay(alignment: .bottom) {
                     if isMenuOpen {
-                        controlMenu.padding(.bottom, wide ? 112 : 0).transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+                        controlMenu.padding(.bottom, wide ? 112 : 0).transition(.scale(scale: 0.94, anchor: .bottom))
                     } else if activeMenuItem != nil && !editing {
-                        activeControlDetail.padding(.bottom, wide ? 112 : 0).transition(.opacity.combined(with: .move(edge: .bottom)))
+                        activeControlDetail.padding(.bottom, wide ? 112 : 0).transition(.move(edge: .bottom))
                     }
                 }
                 .clipped()
@@ -253,7 +252,7 @@ struct ContentView: View {
                 .scaleEffect(loupe && activeMenuItem == .focus ? 3 : 1)
                 .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
                 .overlay {
-                    if horizon && scenePhase == .active && !showSettings && !editing {
+                    if !editing && horizon && scenePhase == .active && !showSettings {
                         HorizonGuide().allowsHitTesting(false)
                     }
                     if dualCropGuides {
@@ -272,11 +271,11 @@ struct ContentView: View {
                     VStack {
                         if camera.configuring {
                             ProgressView().padding(10).camProGlass(Circle())
-                        } else if let badge = pipelineBadge {
+                        } else if !editing, let badge = pipelineBadge {
                             Text(badge).font(.caption2.bold()).foregroundStyle(accent)
                                 .padding(10).camProGlass(Capsule())
                         }
-                        if camera.portraitWarningsEnabled, let hint = camera.portraitHint {
+                        if !editing && camera.portraitWarningsEnabled, let hint = camera.portraitHint {
                             Text(hint).font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12).frame(minHeight: 36)
                                 .camProGlass(Capsule())
@@ -311,11 +310,11 @@ struct ContentView: View {
                     Image(systemName: "checkmark").frame(width: 44, height: 44)
                 }.camProGlass(Circle()).accessibilityLabel("Done")
                 Spacer()
-                Text("Styles").font(.headline)
+                Text(camera.comparing ? "Original" : "Styles").font(.headline).contentTransition(.interpolate)
                 Spacer()
                 Image(systemName: "rectangle.on.rectangle").frame(width: 44, height: 44)
                     .camProGlass(Circle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in camera.comparing = true }
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { _ in if !camera.comparing { camera.comparing = true } }
                         .onEnded { _ in camera.comparing = false })
                     .accessibilityLabel("Hold for original")
                 Button { camera.resetStyleAdjustment() } label: {
@@ -323,7 +322,7 @@ struct ContentView: View {
                 }.camProGlass(Circle()).accessibilityLabel("Reset styles")
             } else {
                 guideMenu
-                if camera.captureMode == .photo && !camera.livePhotosEnabled {
+                if !minimal && camera.captureMode == .photo && !camera.livePhotosEnabled {
                     Menu {
                         ForEach(PhotoAspectRatio.allCases) { ratio in
                             Button(ratio.title) { camera.setPhotoAspectRatio(ratio) }
@@ -350,7 +349,7 @@ struct ContentView: View {
                 }
                 if !camera.livePhotosEnabled {
                     Button { performMenuAction(.style) } label: {
-                        Image(systemName: "swatchpalette").frame(width: 44, height: 44)
+                        Image(systemName: camera.styleAdjustment.isNeutral ? "swatchpalette" : "swatchpalette.fill").frame(width: 44, height: 44)
                     }.camProGlass(Circle()).accessibilityLabel("Styles")
                 }
             }
@@ -378,34 +377,43 @@ struct ContentView: View {
                 Toggle("Automatic portraits", isOn: Binding(get: { camera.autoPortrait }, set: camera.setAutoPortrait))
                 Toggle("Live Photo", isOn: Binding(get: { camera.livePhotosEnabled }, set: camera.setLive))
             }
-            Picker("Self-timer", selection: $timerSeconds) {
-                Text("Off").tag(0)
-                Text("3 seconds").tag(3)
-                Text("10 seconds").tag(10)
-            }
-            Menu("Interval shooting") {
-                Picker("Delay between frames", selection: $interval) {
+            Menu("Timer & interval", systemImage: "timer") {
+                Picker("Self-timer", selection: $timerSeconds) {
                     Text("Off").tag(0)
-                    ForEach([3, 5, 10, 30], id: \.self) { Text("\($0) seconds").tag($0) }
+                    Text("3 seconds").tag(3)
+                    Text("10 seconds").tag(10)
                 }
-                Picker("Frames", selection: $sequenceCount) {
-                    ForEach([3, 5, 10, 20], id: \.self) { Text("\($0) frames").tag($0) }
+                Menu("Interval shooting") {
+                    Picker("Delay between frames", selection: $interval) {
+                        Text("Off").tag(0)
+                        ForEach([3, 5, 10, 30], id: \.self) { Text("\($0) seconds").tag($0) }
+                    }
+                    Picker("Frames", selection: $sequenceCount) {
+                        ForEach([3, 5, 10, 20], id: \.self) { Text("\($0) frames").tag($0) }
+                    }
                 }
             }
-            Toggle("Level", isOn: $horizon)
-            Toggle("Prime crops", isOn: $primes)
-            Toggle("Hide looks until capture", isOn: $camera.hideGrade)
-            Toggle("Histogram & highlights", isOn: $camera.meter).disabled(camera.livePhotosEnabled)
-            Toggle("Focus peaking", isOn: $camera.peaking).disabled(camera.livePhotosEnabled)
-            Toggle("Low power preview", isOn: $economical)
-            Toggle("Eye autofocus", isOn: $camera.eyeFocusEnabled)
-            Toggle("Portrait warnings", isOn: $camera.portraitWarningsEnabled)
-            Toggle("Dual crop guides", isOn: $dualCropGuides)
-            Toggle("Minimal controls", isOn: $minimal)
+            Menu("Framing", systemImage: "viewfinder") {
+                Toggle("Grid", isOn: $settings.showGrid)
+                Toggle("Level", isOn: $horizon)
+                Toggle("Prime crops", isOn: $primes)
+                Toggle("Dual crop guides", isOn: $dualCropGuides)
+            }
+            Menu("Focus & exposure aids", systemImage: "scope") {
+                Toggle("Eye autofocus", isOn: $camera.eyeFocusEnabled)
+                Toggle("Portrait warnings", isOn: $camera.portraitWarningsEnabled)
+                Toggle("Focus peaking", isOn: $camera.peaking)
+                Toggle("Histogram & highlights", isOn: $camera.meter)
+            }.disabled(camera.livePhotosEnabled)
+            Menu("Preview", systemImage: "eye") {
+                Toggle("Minimal controls", isOn: $minimal)
+                Toggle("Hide looks until capture", isOn: $camera.hideGrade)
+                Toggle("Low power preview", isOn: $economical)
+            }
             Button("Settings") { showSettings = true }
         } label: {
-            Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-        }.camProGlass(Circle()).accessibilityLabel("Camera controls")
+            Image(systemName: "ellipsis").frame(width: 44, height: 44)
+        }.camProGlass(Circle()).accessibilityLabel("Capture options")
     }
 
     private var captureFeedbackOverlay: some View {
@@ -415,7 +423,8 @@ struct ContentView: View {
     @ViewBuilder
     private var bottomControlSystem: some View {
         if editing {
-            styleControlDetail.transition(.move(edge: .bottom).combined(with: .opacity))
+            StyleEditor(camera: camera, styles: camera.styles)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
             VStack(spacing: 4) {
                 modePicker.disabled(remaining > 0)
@@ -432,8 +441,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 92)
-                .background(.black.opacity(0.36), in: Capsule())
-                .camProGlass(Capsule())
+                .background(.black.opacity(wide ? 0.5 : 0), in: Capsule())
                 .padding(.horizontal, 8)
             }
             .padding(.bottom, 6)
@@ -521,12 +529,11 @@ struct ContentView: View {
         Button(action: shoot) {
             ZStack {
                 Circle()
-                    .fill(.clear)
-                    .frame(width: 72, height: 72)
-                    .camProGlass(Circle())
+                    .stroke(.white, lineWidth: 3)
+                    .frame(width: 70, height: 70)
                 Circle()
                     .fill(camera.isCapturing ? Color.white.opacity(0.35) : .white)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 59, height: 59)
                     .overlay { Circle().stroke(Color.black.opacity(0.18), lineWidth: 1) }
             }
         }
@@ -552,7 +559,8 @@ struct ContentView: View {
                 }
             }
         } label: {
-            Image(systemName: isMenuOpen ? "xmark" : "line.3.horizontal")
+            Image(systemName: isMenuOpen ? "xmark" : "slider.horizontal.3")
+                .contentTransition(.symbolEffect(.replace))
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(Color.white)
                 .frame(width: 48, height: 48)
@@ -604,7 +612,7 @@ struct ContentView: View {
             case .exposure:
                 exposureControlDetail
             case .style:
-                styleControlDetail
+                EmptyView()
             case .cinematic:
                 cinematicControlDetail
             case .settings:
@@ -768,64 +776,8 @@ struct ContentView: View {
         }
     }
 
-    private var styleControlDetail: some View {
-        VStack(spacing: 12) {
-            Picker("Styles", selection: $stylePage) {
-                Text("Palette").tag(0)
-                Text("Texture").tag(1)
-                Text("LUTs").tag(2)
-            }.pickerStyle(.segmented).frame(maxWidth: 320)
-            if stylePage == 2 {
-                LUTStudio(camera: camera)
-            } else if stylePage == 1 {
-                HStack(spacing: 12) {
-                    ForEach(SurfaceLook.allCases, id: \.self) { look in
-                        Button { camera.updateTexture { $0.look = look } } label: {
-                            VStack {
-                                Image(systemName: look.symbol)
-                                    .frame(width: 46, height: 46)
-                                    .foregroundStyle(camera.styleAdjustment.look == look ? Color.black : .white)
-                                    .background(camera.styleAdjustment.look == look ? Color.white : .white.opacity(0.12), in: Circle())
-                                Text(look.rawValue).font(.caption).foregroundStyle(.white)
-                            }
-                        }
-                    }
-                }
-                LabeledContent("Strength") {
-                    Slider(value: Binding(get: { camera.styleAdjustment.intensity },
-                                          set: { value in camera.updateTexture { $0.intensity = value } }))
-                        .disabled(camera.styleAdjustment.look == .standard)
-                }
-                LabeledContent("Grain") {
-                    Slider(value: Binding(get: { camera.styleAdjustment.grain },
-                                          set: { value in camera.updateTexture { $0.grain = value } }))
-                }
-            } else {
-                PhotoStylePresetPicker(selectedStyle: camera.selectedPhotoStyle, select: camera.applyStylePreset)
-                    .frame(height: 58)
-                HStack(spacing: 20) {
-                    StyleGridPad(tone: Binding(get: { camera.styleAdjustment.tone }, set: { camera.setStyleAdjustment(tone: $0) }),
-                                 color: Binding(get: { camera.styleAdjustment.color }, set: { camera.setStyleAdjustment(color: $0) }))
-                        .frame(width: 126, height: 126)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Tone  \(Int(camera.styleAdjustment.tone))")
-                        Text("Colour  \(Int(camera.styleAdjustment.color))")
-                        Text("Palette  \(Int(camera.styleAdjustment.palette))")
-                        PaletteSlider(value: Binding(get: { camera.styleAdjustment.palette }, set: { camera.setStyleAdjustment(palette: $0) }))
-                            .frame(height: 28)
-                    }.monospacedDigit().frame(maxWidth: 160)
-                }
-            }
-        }
-        .font(.subheadline.weight(.medium))
-        .padding(.horizontal, 18)
-        .frame(maxWidth: .infinity).frame(height: 260)
-        .background(.black)
-        .animation(reduceMotion ? nil : .snappy, value: stylePage)
-    }
-
     private var cinematicControlDetail: some View {
-        CameraControlDetail(title: "Cinematic Lens", width: 332, onClose: { closeActiveControl() }) {
+        CameraControlDetail(title: "Cinema lenses", width: 352, onClose: { closeActiveControl() }) {
 
 
             ScrollView(.horizontal, showsIndicators: false) {
@@ -846,20 +798,10 @@ struct ContentView: View {
                            start: "circle", end: "circle.fill")
             }
             Text(camera.cinematicLensEffect.detail)
-                .font(.system(size: 11, weight: .medium))
+                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.primary.opacity(0.62))
         }
-    }
-
-    private func stateButton(title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 11, weight: .bold, design: .rounded))
-                .tracking(0.7)
-                .frame(minWidth: 58, minHeight: 30)
-                .camProGlass(Capsule())
-        }
-        .buttonStyle(CameraPressStyle())
     }
 
     private func choiceButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
@@ -872,7 +814,7 @@ struct ContentView: View {
                 }
             }
             .font(.system(size: 12, weight: .semibold, design: .rounded))
-            .frame(maxWidth: .infinity, minHeight: 39)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .foregroundStyle(Color.primary)
             .background {
                 if isSelected {
@@ -881,7 +823,7 @@ struct ContentView: View {
                     Color.clear
                 }
             }
-            .camProGlass(RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .clipShape(Capsule())
         }
         .buttonStyle(CameraPressStyle())
     }
@@ -916,45 +858,10 @@ struct ContentView: View {
             showSettings = true
         case .zoom:
             openZoomControl()
-        case .focus:
-            if isFocusSupported && !camera.manualControlsEnabled { camera.setManualControlsEnabled(true) }
-            withAnimation(.easeOut(duration: 0.18)) {
+        default:
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.26)) {
                 isMenuOpen = false
                 activeMenuItem = item
-            }
-        case .exposure:
-            withAnimation(.easeOut(duration: 0.18)) {
-                isMenuOpen = false
-                activeMenuItem = item
-            }
-        case .flash:
-            let modes = PhotoFlashMode.allCases
-            if let index = modes.firstIndex(of: camera.photoFlashMode) {
-                camera.setPhotoFlashMode(modes[(index + 1) % modes.count])
-            }
-            dismissMenu()
-        case .aspectRatio:
-            let ratios = PhotoAspectRatio.allCases
-            if let index = ratios.firstIndex(of: camera.photoAspectRatio) {
-                withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
-                    camera.setPhotoAspectRatio(ratios[(index + 1) % ratios.count])
-                }
-            }
-        case .lens:
-            let lenses = PhotoLens.allCases
-            if let index = lenses.firstIndex(of: camera.photoLens) {
-                camera.setPhotoLens(lenses[(index + 1) % lenses.count])
-            }
-            dismissMenu()
-        case .style:
-            withAnimation(.easeOut(duration: 0.18)) {
-                isMenuOpen = false
-                activeMenuItem = .style
-            }
-        case .cinematic:
-            withAnimation(.easeOut(duration: 0.18)) {
-                isMenuOpen = false
-                activeMenuItem = .cinematic
             }
         }
     }
@@ -1161,91 +1068,129 @@ private struct CameraMenuRow: View {
     }
 }
 
-private struct StyleGridPad: View {
-    @Binding var tone: Double     // -100...100, vertical axis (up = brighter)
-    @Binding var color: Double    // -100...100, horizontal axis (right = warmer)
+private struct StyleEditor: View {
+    let camera: CameraModel
+    @ObservedObject var styles: StyleSession
+    @State private var stylePage = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func adjustment(_ path: WritableKeyPath<PhotoStyleAdjustment, Double>) -> Binding<Double> {
+        Binding(get: { styles.value[keyPath: path] }, set: { value in
+            camera.updateTexture { $0[keyPath: path] = value }
+        })
+    }
 
     var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            let dotSpacing: CGFloat = 11
-            let columns = max(Int(size.width / dotSpacing), 1)
-            let rows = max(Int(size.height / dotSpacing), 1)
-            let handleInset: CGFloat = 14
-            let handleX = handleInset + (size.width - (handleInset * 2)) * CGFloat((color + 100) / 200)
-            let handleY = handleInset + (size.height - (handleInset * 2)) * CGFloat(1 - (tone + 100) / 200)
-
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                .white.opacity(0.08), .white.opacity(0.21)
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                    )
-                    .overlay {
-                        RadialGradient(
-                            colors: [Color.white.opacity(0.26), .clear],
-                            center: .top,
-                            startRadius: 0,
-                            endRadius: size.width * 0.72
-                        )
-                        .blendMode(.screen)
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(Color.white.opacity(0.26), lineWidth: 0.8)
-                    }
-
-                ForEach(0..<rows, id: \.self) { row in
-                    ForEach(0..<columns, id: \.self) { col in
-                        Circle()
-                            .fill(Color.white.opacity(0.38))
-                            .frame(width: 2, height: 2)
-                            .shadow(color: Color.white.opacity(0.58), radius: 3)
-                            .position(
-                                x: CGFloat(col) * dotSpacing + dotSpacing / 2,
-                                y: CGFloat(row) * dotSpacing + dotSpacing / 2
-                            )
+        VStack(spacing: 9) {
+            Picker("Styles", selection: $stylePage) {
+                Text("Palette").tag(0)
+                Text("Light").tag(3)
+                Text("Texture").tag(1)
+                Text("LUTs").tag(2)
+            }.pickerStyle(.segmented).frame(maxWidth: 320)
+            if stylePage == 2 {
+                LUTStudio(camera: camera, styles: styles)
+            } else if stylePage == 3 {
+                VStack(spacing: 8) {
+                    LabeledContent("Highlights", value: styles.value.highlights.formatted(.percent.precision(.fractionLength(0))))
+                    Slider(value: adjustment(\.highlights)).accessibilityLabel("Highlight compression")
+                    LabeledContent("Vibrance", value: String(format: "%+.0f", styles.value.vibrance * 100))
+                    Slider(value: adjustment(\.vibrance), in: -1...1).accessibilityLabel("Vibrance")
+                    Button("Reset light") { camera.updateTexture { $0.highlights = 0; $0.vibrance = 0 } }
+                        .frame(minHeight: 44)
+                }
+            } else if stylePage == 1 {
+                HStack(spacing: 12) {
+                    ForEach(SurfaceLook.allCases, id: \.self) { look in
+                        Button { camera.updateTexture { $0.look = look } } label: {
+                            VStack {
+                                Image(systemName: look.symbol)
+                                    .frame(width: 46, height: 46)
+                                    .foregroundStyle(camera.styleAdjustment.look == look ? Color.black : .white)
+                                    .background(camera.styleAdjustment.look == look ? Color.white : .white.opacity(0.12), in: Circle())
+                                Text(look.rawValue).font(.caption).foregroundStyle(.white)
+                            }
+                        }
                     }
                 }
-
-                ZStack {
-                    Circle()
-                        .fill(.ultraThinMaterial)
-                    Circle()
-                        .stroke(
-                            AngularGradient(
-                                colors: [.white, .gray, .white],
-                                center: .center
-                            ),
-                            lineWidth: 3
-                        )
-                    Circle()
-                        .fill(Color.white.opacity(0.95))
-                        .frame(width: 8, height: 8)
+                LabeledContent("Strength") {
+                    Slider(value: Binding(get: { camera.styleAdjustment.intensity },
+                                          set: { value in camera.updateTexture { $0.intensity = value } }))
+                        .disabled(camera.styleAdjustment.look == .standard)
                 }
-                .frame(width: 27, height: 27)
-                .shadow(color: Color.black.opacity(0.30), radius: 5, y: 2)
-                .shadow(color: .white.opacity(0.42), radius: 6)
-                    .position(
-                        x: handleX,
-                        y: handleY
-                    )
+                LabeledContent("Grain") {
+                    Slider(value: Binding(get: { camera.styleAdjustment.grain },
+                                          set: { value in camera.updateTexture { $0.grain = value } }))
+                }
+            } else {
+                PhotoStylePresetPicker(selectedStyle: camera.selectedPhotoStyle, select: camera.applyStylePreset)
+                    .frame(height: 58)
+                HStack(spacing: 20) {
+                    StyleGridPad(tone: styles.value.tone, color: styles.value.color) { tone, color in
+                        camera.setStyleAdjustment(tone: tone, color: color)
+                    }
+                        .frame(width: 126, height: 126)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Tone  \(Int(camera.styleAdjustment.tone))")
+                        Text("Warmth  \(Int(camera.styleAdjustment.color))")
+                        Text("Palette  \(Int(camera.styleAdjustment.palette))")
+                        PaletteSlider(value: Binding(get: { camera.styleAdjustment.palette }, set: { camera.setStyleAdjustment(palette: $0) }))
+                            .frame(height: 44)
+                    }.monospacedDigit().frame(maxWidth: 160)
+                }
             }
-            .contentShape(Rectangle())
-            .highPriorityGesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let clampedX = min(max(value.location.x, 0), size.width)
-                        let clampedY = min(max(value.location.y, 0), size.height)
-                        color = Double((clampedX / size.width) * 200 - 100)
-                        tone = Double((1 - clampedY / size.height) * 200 - 100)
-                    }
-            )
+        }
+        .font(.subheadline.weight(.medium))
+        .padding(.horizontal, 18)
+        .frame(maxWidth: .infinity).frame(height: 266)
+        .background(.black)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: stylePage)
+        .sensoryFeedback(.selection, trigger: stylePage)
+        .sensoryFeedback(.selection, trigger: styles.preset)
+        .onAppear { camera.editingStyles(true) }
+        .onDisappear { camera.editingStyles(false) }
+    }
+
+}
+
+private struct StyleGridPad: View {
+    let tone: Double
+    let color: Double
+    let change: (Double, Double) -> Void
+
+    var body: some View {
+        Canvas { context, size in
+            let dx = (size.width - 24) / 10
+            let dy = (size.height - 24) / 10
+            let x = 12 + dx * CGFloat((color + 100) / 20)
+            let y = 12 + dy * CGFloat((100 - tone) / 20)
+            for row in 0...10 {
+                for column in 0...10 {
+                    let point = CGPoint(x: 12 + CGFloat(column) * dx, y: 12 + CGFloat(row) * dy)
+                    let active = abs(point.x - x) < dx / 2 || abs(point.y - y) < dy / 2
+                    let r: CGFloat = active ? 1.6 : 1.1
+                    let dot = CGRect(x: point.x - r, y: point.y - r, width: 2*r, height: 2*r)
+                    context.fill(Path(ellipseIn: dot), with: .color(.white.opacity(active ? 0.85 : 0.3)))
+                }
+            }
+            context.fill(Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14)), with: .color(.white))
+        }
+        .background(LinearGradient(colors: [.white.opacity(0.32), .white.opacity(0.06)], startPoint: .top, endPoint: .bottom),
+                    in: RoundedRectangle(cornerRadius: 20))
+        .overlay {
+            GeometryReader { proxy in
+                Color.clear.contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                        let x = (drag.location.x - 12) / max(1, proxy.size.width - 24)
+                        let y = (drag.location.y - 12) / max(1, proxy.size.height - 24)
+                        change((100 - 200 * Double(y)).rounded(), (200 * Double(x) - 100).rounded())
+                    })
+                    .simultaneousGesture(TapGesture(count: 2).onEnded { change(0, 0) })
+            }
+        }
+        .accessibilityRepresentation {
+            Slider(value: Binding(get: { tone }, set: { change($0, color) }), in: -100...100) { Text("Tone") }
+            Slider(value: Binding(get: { color }, set: { change(tone, $0) }), in: -100...100) { Text("Warmth") }
         }
     }
 }
@@ -1259,44 +1204,47 @@ private struct PhotoStylePresetPicker: View {
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(presets) { preset in
-                    let isSelected = selectedStyle == preset
-                    Button {
-                        // A direct tap always chooses this exact style.
-                        select(preset)
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: preset.compactSymbol)
-                                .font(.system(size: 15, weight: .medium))
-                            Text(preset.compactTitle)
-                                .font(.system(size: 9, weight: .bold, design: .rounded))
-                                .lineLimit(1)
-                        }
-                        .frame(width: 54, height: 54)
-                        .foregroundStyle(isSelected ? Color.black : Color.primary)
-                        .background(
-                            isSelected ? CamProTheme.accent.opacity(0.78) : Color.white.opacity(0.09),
-                            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                .stroke(Color.white.opacity(isSelected ? 0.42 : 0.18), lineWidth: 0.7)
-                        }
-                        .overlay(alignment: .topTrailing) {
-                            if isSelected {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .padding(5)
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(presets) { preset in
+                        let isSelected = selectedStyle == preset
+                        Button {
+                            // A direct tap always chooses this exact style.
+                            select(preset)
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: preset.compactSymbol)
+                                    .font(.system(size: 15, weight: .medium))
+                                Text(preset.compactTitle)
+                                    .font(.caption2.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 66, height: 54)
+                            .foregroundStyle(isSelected ? Color.black : Color.primary)
+                            .background(
+                                isSelected ? CamProTheme.accent.opacity(0.78) : Color.white.opacity(0.09),
+                                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .stroke(Color.white.opacity(isSelected ? 0.42 : 0.18), lineWidth: 0.7)
                             }
                         }
+                        .buttonStyle(CameraPressStyle())
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        .accessibilityLabel(preset.rawValue)
+                        .id(preset)
                     }
-                    .buttonStyle(CameraPressStyle())
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+                .padding(.vertical, 2)
+            }
+            .onChange(of: selectedStyle, initial: true) { previous, current in
+                guard let current else { return }
+                withAnimation(previous == nil ? nil : .snappy(duration: 0.22)) {
+                    reader.scrollTo(current, anchor: .center)
                 }
             }
-            .padding(.vertical, 2)
         }
         // Keep horizontal scrolling for the row, while an intentional vertical
         // swipe cycles presets. The simultaneous gesture leaves button taps
@@ -1366,6 +1314,9 @@ private struct CinematicLensPresetButton: View {
         case .portrait: return "person.crop.circle"
         case .anamorphic: return "rectangle.ratio.16.to.9"
         case .dream: return "sparkles"
+        case .prime: return "viewfinder"
+        case .mist: return "sun.haze"
+        case .swirl: return "tornado"
         }
     }
 
@@ -1432,7 +1383,7 @@ private struct PaletteSlider: View {
                     }
             )
         }
-        .frame(height: 26)
+        .frame(height: 44)
         .accessibilityLabel("Palette intensity")
         .accessibilityValue("\(Int(value)) percent")
         .accessibilityAdjustableAction { direction in
@@ -1476,6 +1427,17 @@ private struct CameraControlDetail<Content: View>: View {
         .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .camProGlass(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.24), radius: 18, y: 8)
+    }
+}
+
+private struct CameraGlassGroup<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 6) { content() }
+        } else {
+            content()
+        }
     }
 }
 

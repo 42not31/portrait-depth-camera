@@ -8,27 +8,6 @@ struct SettingsView: View {
     @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
 
-    private var toneBinding: Binding<Double> {
-        Binding(
-            get: { camera.styleAdjustment.tone },
-            set: { camera.setStyleAdjustment(tone: $0) }
-        )
-    }
-
-    private var colorBinding: Binding<Double> {
-        Binding(
-            get: { camera.styleAdjustment.color },
-            set: { camera.setStyleAdjustment(color: $0) }
-        )
-    }
-
-    private var paletteBinding: Binding<Double> {
-        Binding(
-            get: { camera.styleAdjustment.palette },
-            set: { camera.setStyleAdjustment(palette: $0) }
-        )
-    }
-
     var body: some View {
         NavigationStack {
             List {
@@ -65,28 +44,6 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent("Tone", value: String(format: "%.0f", camera.styleAdjustment.tone))
-                        Slider(value: toneBinding, in: -100...100)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent("Color", value: String(format: "%.0f", camera.styleAdjustment.color))
-                        Slider(value: colorBinding, in: -100...100)
-                    }
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent("Palette", value: String(format: "%.0f", camera.styleAdjustment.palette))
-                        Slider(value: paletteBinding, in: 0...100)
-                    }
-                    Button("Reset style controls") {
-                        camera.resetStyleAdjustment()
-                    }
-                } header: {
-                    Text("PALETTE")
-                } footer: {
-                    Text("Styles and LUTs affect the processed image. RAW keeps the full sensor frame.")
-                }
-
-                Section {
                     Picker("Menu appearance", selection: $settings.menuDisplayStyle) {
                         ForEach(MenuDisplayStyle.allCases) { style in
                             Text(style.title).tag(style)
@@ -97,11 +54,11 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    LabeledContent("App", value: "CamPro Beta")
+                    LabeledContent("App", value: "CamPro 2.0")
                     LabeledContent("Developer", value: "Abhijeet Mitra")
                     LabeledContent(
                         "Build",
-                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 61"
+                        value: (Bundle.main.object(forInfoDictionaryKey: "CAMPRO_BUILD_NAME") as? String) ?? "Build 62"
                     )
                 } header: {
                     Text("ABOUT")
