@@ -5,6 +5,7 @@ struct SettingsView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
     @AppStorage("economicalPreview") private var economical = false
+    @AppStorage("finderQuality") private var quality: FinderQuality = .balanced
     @AppStorage("cameraMinimal") private var minimal = false
     @Environment(\.dismiss) private var dismiss
 
@@ -22,6 +23,18 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Picker("Preview quality", selection: $quality) {
+                        ForEach(FinderQuality.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .sensoryFeedback(.selection, trigger: quality)
+                    option("Low power preview", "battery.75percent", $economical)
+                } header: {
+                    Text("Viewfinder quality")
+                } footer: {
+                    Text(economical ? "Low power limits the effects preview to 448 pixels and 15 fps. Saved resolution stays the same." : quality.explanation + " This affects live effects only. Depth blur is applied on capture.")
+                }
                 Section("Viewfinder") {
                     option("Minimal controls", "viewfinder", $minimal)
                     Picker(selection: $settings.menuDisplayStyle) {
@@ -35,7 +48,6 @@ struct SettingsView: View {
                 }
                 Section {
                     option("Mirror selfies", "arrow.left.and.right.righttriangle.left.righttriangle.right", $settings.mirrorFrontCamera)
-                    option("Low power preview", "battery.75percent", $economical)
                     option("Reduce low-light noise", "moon.stars", $camera.lowLight)
                     option("Prioritize photo quality", "camera.aperture", $camera.preferQuality)
                     option("Editable Live Photo styles", "livephoto", $camera.styleLiveMotion)

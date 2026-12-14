@@ -24,7 +24,12 @@ struct ContentView: View {
         guard landscape else { return .portrait }
         return camera.videoOrientation == .landscapeLeft ? .landscapeLeft : .landscapeRight
     }
-    private var wide: Bool { camera.photoAspectRatio == .sixteenNine && !editing }
+    private var wide: Bool { camera.photoAspectRatio != .fourThree && !editing }
+    private var previewLimit: CGFloat {
+        if thermal == .serious || thermal == .critical { return 352 }
+        if economical || systemLimited { return 448 }
+        return quality.pixels(portrait: camera.captureMode == .portrait)
+    }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var accent: Color { .white }
     private var editing: Bool { activeMenuItem == .style }
@@ -39,6 +44,9 @@ struct ContentView: View {
     @State private var remaining = 0
     @State private var countdown: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("finderQuality") private var quality: FinderQuality = .balanced
+    @State private var systemLimited = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var thermal = ProcessInfo.processInfo.thermalState
     @AppStorage("economicalPreview") private var economical = false
     @State private var displayedCaptureMode: CaptureMode = .portrait
     @Namespace private var modeSelectionNamespace
@@ -65,11 +73,6 @@ struct ContentView: View {
             return "\(Int((camera.zoomFactor * 26).rounded()))mm"
         }
         return formattedZoom(camera.zoomFactor)
-    }
-
-    private var previewAspectRatio: CGFloat {
-        let ratio = camera.photoAspectRatio.value
-        return landscape ? ratio : 1 / ratio
     }
 
     private func ratioTitle(_ ratio: PhotoAspectRatio) -> String {
@@ -133,18 +136,21 @@ struct ContentView: View {
                         Color.black.opacity(0.08).contentShape(Rectangle()).onTapGesture { dismissMenu() }
                     }
                 }
-                .overlay(alignment: .bottom) {
+                .overlay(alignment: landscape ? .trailing : .bottom) {
                     if isMenuOpen {
                         controlMenu.padding(.bottom, insetControls ? 96 : 0).transition(.scale(scale: 0.94, anchor: .bottom))
                     } else if activeMenuItem != nil && !editing {
-                        activeControlDetail.padding(.bottom, insetControls ? 96 : 0).transition(.move(edge: .bottom))
+                        activeControlDetail
+                            .padding(.bottom, insetControls ? 96 : 0)
+                            .padding(.trailing, landscape ? 8 : 0)
+                            .transition(.move(edge: landscape ? .trailing : .bottom).combined(with: .opacity))
                     }
                 }
                 .clipped()
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: activeMenuItem)
                 .animation(reduceMotion ? nil : .spring(duration: 0.25, bounce: 0.08), value: isMenuOpen)
                 .overlay(alignment: .top) {
-                    if (wide || landscape) && (!landscape || !panelOpen || editing) {
+                    if (wide && !landscape) || (landscape && !panelOpen) {
                         topControls.padding(.top, 6)
                     }
                 }
@@ -152,7 +158,10 @@ struct ContentView: View {
                     if insetControls {
                         captureRow
                     } else if landscape && !panelOpen {
-                        modePicker.padding(.bottom, 6).disabled(camera.configuring || camera.isCapturing || remaining > 0)
+                        modePicker.padding(.bottom, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.leading, 12)
+                            .disabled(camera.configuring || camera.isCapturing || remaining > 0)
                     }
                 }
             bottomControlSystem
@@ -191,6 +200,14 @@ struct ContentView: View {
         }
         .sensoryFeedback(.impact(weight: .light), trigger: camera.isCapturing) { _, active in active }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: editing)
+        .onChange(of: quality, initial: true) { _, value in camera.finderQuality = value }
+        .onChange(of: previewLayoutKey) { _, _ in focusPoint = nil }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            thermal = ProcessInfo.processInfo.thermalState
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            systemLimited = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
         .onChange(of: economical, initial: true) { _, value in camera.economical = value }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
@@ -217,6 +234,7 @@ struct ContentView: View {
         .onChange(of: settings.mirrorFrontCamera) { enabled in
             camera.setFrontCameraMirroring(enabled)
         }
+        .onChange(of: camera.isUsingFrontCamera) { _, _ in focusPoint = nil }
         .onChange(of: camera.captureMode) { mode in
             dismissMenu()
             withAnimation(.snappy(duration: 0.28, extraBounce: 0)) {
@@ -250,8 +268,9 @@ struct ContentView: View {
     private var previewSurface: some View {
         GeometryReader { proxy in
             let availableHeight = max(1, proxy.size.height)
-            let previewHeight = min(availableHeight, proxy.size.width / previewAspectRatio)
-            let previewWidth = min(proxy.size.width, previewHeight * previewAspectRatio)
+            let framing = FinderFrame(size: proxy.size, landscape: landscape, ratio: camera.photoAspectRatio)
+            let canvas = framing.canvas
+            let crop = framing.crop
 
             ZStack(alignment: .top) {
                 Color.black
@@ -263,9 +282,10 @@ struct ContentView: View {
                     videoOrientation: displayOrientation,
                     isMirrored: camera.isUsingFrontCamera && settings.mirrorFrontCamera,
                     onTap: { viewPoint, devicePoint in
-                        if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap,
-                           previewWidth > 0, previewHeight > 0 {
-                            camera.flarePoint = CGPoint(x: viewPoint.x / previewWidth, y: viewPoint.y / previewHeight)
+                        guard crop.contains(viewPoint) else { return }
+                        if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap {
+                            camera.flarePoint = CGPoint(x: (viewPoint.x - crop.minX) / crop.width,
+                                                        y: (viewPoint.y - crop.minY) / crop.height)
                         }
                         guard !camera.manualControlsEnabled else { return }
                         camera.focus(at: devicePoint)
@@ -276,35 +296,39 @@ struct ContentView: View {
                         camera.setZoomFactor(factor)
                     },
                 )
-                .frame(width: previewWidth, height: previewHeight)
-                .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
+                .frame(width: canvas.width, height: canvas.height)
                 .overlay {
                     if camera.showsEffects {
-                        EffectSurface(display: camera.effectDisplay, limit: camera.captureMode == .portrait ? 544 : 704)
+                        EffectSurface(display: camera.effectDisplay, limit: previewLimit)
                             .scaleEffect(x: camera.isUsingFrontCamera && settings.mirrorFrontCamera ? -1 : 1, y: 1)
-                            .frame(width: previewWidth, height: previewHeight)
-                            .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
+                            .frame(width: crop.width, height: crop.height)
                             .allowsHitTesting(false)
                     }
                 }
                 .scaleEffect(loupe && activeMenuItem == .focus ? 3 : 1)
-                .clipShape(RoundedRectangle(cornerRadius: wide ? 0 : 28, style: .continuous))
                 .overlay {
-                    if !editing && horizon && scenePhase == .active && !showSettings {
-                        HorizonGuide().allowsHitTesting(false)
-                    }
-                    if dualCropGuides {
-                        CropGuides().allowsHitTesting(false)
-                    }
-                    if settings.showGrid {
-                        GridOverlay().allowsHitTesting(false)
-                    }
-                    if let focusPoint, !camera.manualControlsEnabled && settings.showFocusReticle {
-                        FocusReticle()
-                            .id(focusAnimationID)
-                            .position(focusPoint)
-                    }
+                    ZStack {
+                        if camera.photoAspectRatio == .scope {
+                            ScopeMask(crop: crop)
                         }
+                        ZStack {
+                            if !editing && horizon && scenePhase == .active && !showSettings { HorizonGuide() }
+                            if dualCropGuides { CropGuides() }
+                            if settings.showGrid { GridOverlay() }
+                        }
+                        .frame(width: crop.width, height: crop.height).clipped()
+                        if let focusPoint, !camera.manualControlsEnabled && settings.showFocusReticle {
+                            FocusReticle().id(focusAnimationID).position(focusPoint)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(.white.opacity(0.13), lineWidth: 0.75)
+                        .allowsHitTesting(false)
+                }
                 .overlay(alignment: .bottom) {
                     VStack {
                         if camera.configuring {
@@ -320,7 +344,7 @@ struct ContentView: View {
                         }
                     }
                     .padding(12)
-                    .padding(.bottom, insetControls ? 142 : (landscape ? 54 : 0))
+                    .padding(.bottom, insetControls ? 86 : (landscape ? 54 : 0))
                     .opacity(panelOpen ? 0 : 1).allowsHitTesting(false)
                 }
                 .overlay(alignment: .topLeading) {
@@ -446,6 +470,10 @@ struct ContentView: View {
     }
 
     private var pipelineBadge: String? {
+        if camera.captureMode == .portrait && camera.cinematicLensEffect == .off {
+            if !camera.includeDepthData || !camera.depthCaptureAvailable { return "DEPTH OFF" }
+            if camera.portraitBlur != .auto { return camera.portraitBlur == .off ? "DEPTH ONLY" : camera.portraitBlur.rawValue.uppercased() + " BLUR" }
+        }
         if camera.cinematicLensEffect != .off {
             let suffix = camera.hideGrade ? " · ON SAVE" : (camera.depthCaptureAvailable && camera.includeDepthData ? "" : " · LOOK ONLY")
             return camera.cinematicLensEffect.rawValue.uppercased() + suffix
@@ -498,6 +526,9 @@ struct ContentView: View {
             Menu("Preview", systemImage: "eye") {
                 Toggle("Minimal controls", isOn: $minimal)
                 Toggle("Hide looks until capture", isOn: $camera.hideGrade)
+                Picker("Quality", selection: $quality) {
+                    ForEach(FinderQuality.allCases) { Text($0.rawValue).tag($0) }
+                }
                 Toggle("Low power preview", isOn: $economical)
             }
             Button("Settings") { showSettings = true }
@@ -535,9 +566,12 @@ struct ContentView: View {
     @ViewBuilder
     private var bottomControlSystem: some View {
         if editing {
-            StyleEditor(camera: camera, styles: camera.styles)
-                .frame(width: landscape ? 354 : nil)
-                .transition(.move(edge: landscape ? .trailing : .bottom).combined(with: .opacity))
+            VStack(spacing: 6) {
+                if landscape { topControls }
+                StyleEditor(camera: camera, styles: camera.styles)
+            }
+            .frame(width: landscape ? 354 : nil)
+            .transition(.move(edge: landscape ? .trailing : .bottom).combined(with: .opacity))
         } else if landscape {
             VStack(spacing: 8) {
                 latestPhotoButton.disabled(remaining > 0)
@@ -545,7 +579,10 @@ struct ContentView: View {
                 shutterButton
                 menuButton.disabled(remaining > 0)
                 rotateCameraButton.disabled(remaining > 0)
-            }.frame(width: 88)
+            }
+            .frame(width: 88)
+            .padding(.vertical, 12)
+            .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 38, style: .continuous))
         } else {
             VStack(spacing: 8) {
                 if !insetControls { captureRow }
@@ -585,6 +622,18 @@ struct ContentView: View {
         .opacity(camera.latestPhotoAssetIdentifier == nil ? 0.55 : 1)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: camera.successfulCaptureID)
         .accessibilityLabel("Open Photos")
+        .accessibilityHint("Touch and hold to review the saved shot.")
+        .contextMenu {
+            Button(action: camera.openLatestPhotoInPhotos) {
+                Label("Open Photos", systemImage: "photo.on.rectangle")
+            }
+        } preview: {
+            if let image = camera.latestPhotoImage {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .frame(maxWidth: landscape ? 520 : 340, maxHeight: landscape ? 244 : 560)
+                    .background(.black)
+            }
+        }
     }
 
     private var zoomButton: some View {
@@ -788,20 +837,13 @@ struct ContentView: View {
             CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
                                       set: { camera.setZoomFactor(CGFloat($0)) }),
                        limits: Double(minZoom)...Double(maxZoom), label: "Zoom", start: "minus", end: "plus")
-            if tele {
-                if camera.zoomFactor >= 1.8 {
-                    Picker("Saved background blur", selection: Binding(get: { camera.portraitAperture },
-                            set: camera.setPortraitAperture)) {
-                        Text("Off").tag(CGFloat(16))
-                        Text("Soft").tag(CGFloat(10))
-                        Text("Strong").tag(CGFloat(2.8))
-                    }.pickerStyle(.segmented)
-                    Text("Blur is baked into the photo when depth is available. Choose Off to edit in Photos.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("50–105 mm uses a digital crop. Step back to frame your subject.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+            if camera.captureMode == .portrait {
+                let available = camera.depthCaptureAvailable && camera.includeDepthData
+                Picker("Saved background blur", selection: $camera.portraitBlur) {
+                    ForEach(PortraitBlur.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).disabled(!available)
+                Text(available ? camera.portraitBlur.help : "Enable depth data on a supported camera for background blur.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if isUltraWide {
                 Text("Manual crop for the rear Ultra Wide lens")
@@ -904,7 +946,7 @@ struct ContentView: View {
                     Text("Tap to place").tag(FlareMode.tap)
                     Text("No flare").tag(FlareMode.off)
                 }.pickerStyle(.segmented)
-                Text(camera.flareMode == .tap ? "Close this panel and tap a light in the frame." : "Oval blur uses depth when you take the photo.")
+                Text(camera.flareMode == .tap ? "Close this panel and tap inside the crop." : "Blue flares follow bright points. Oval blur needs depth.")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(camera.cinematicLensEffect.detail)
@@ -1060,6 +1102,42 @@ struct ContentView: View {
         .padding(28)
         .camProGlass(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(28)
+    }
+}
+
+// The outer framing area stays at least as large as 16:9 for Scope.
+// The inner rectangle is the exact center crop used for effects, guides and taps.
+private struct FinderFrame {
+    let canvas: CGSize
+    let crop: CGRect
+
+    init(size: CGSize, landscape: Bool, ratio: PhotoAspectRatio) {
+        let w = max(1, size.width), h = max(1, size.height)
+        let saved = landscape ? ratio.value : 1 / ratio.value
+        let aspect: CGFloat
+        if ratio == .scope {
+            aspect = landscape ? min(saved, max(16.0 / 9, w / h)) : 9.0 / 16
+        } else {
+            aspect = saved
+        }
+        let height = min(h, w / aspect)
+        let width = min(w, height * aspect)
+        canvas = CGSize(width: width, height: height)
+        let cw = min(width, height * saved), ch = min(height, width / saved)
+        crop = CGRect(x: (width - cw) / 2, y: (height - ch) / 2, width: cw, height: ch)
+    }
+}
+
+private struct ScopeMask: View {
+    let crop: CGRect
+    var body: some View {
+        Canvas { context, size in
+            var mask = Path(CGRect(origin: .zero, size: size))
+            mask.addRect(crop)
+            context.fill(mask, with: .color(.black.opacity(0.54)), style: FillStyle(eoFill: true))
+            context.stroke(Path(crop), with: .color(.white.opacity(0.5)), lineWidth: 1)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -1570,9 +1648,11 @@ private struct FocusReticle: View {
     @State private var visible = false
 
     var body: some View {
-        Rectangle()
+        RoundedRectangle(cornerRadius: 16, style: .continuous)
             .stroke(Color.white, lineWidth: 1.5)
+            .shadow(color: .black.opacity(0.55), radius: 2)
             .frame(width: 64, height: 64)
+            .scaleEffect(visible ? 1 : 1.14)
             .opacity(visible ? 1 : 0)
             .onAppear {
                 withAnimation(.easeOut(duration: 0.14)) { visible = true }

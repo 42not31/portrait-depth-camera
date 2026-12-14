@@ -95,7 +95,29 @@ final class StyleSession: ObservableObject {
 
 enum FlareMode { case auto, tap, off }
 
+enum PortraitBlur: String, CaseIterable, Identifiable {
+    case auto = "Auto", off = "Off", soft = "Soft", strong = "Strong"
+    var id: Self { self }
+    var help: String {
+        switch self {
+        case .auto: return "Adds blur on capture with Cinema or 50–105 mm digital crops."
+        case .off: return "Keeps available depth for editing in Photos without adding blur."
+        case .soft, .strong: return "Applies background blur on capture when depth is available."
+        }
+    }
+
+    func amount(zoom: CGFloat, cinema: Bool) -> CGFloat {
+        switch self {
+        case .auto: return cinema || zoom >= 1.8 ? 1 : 0
+        case .off: return 0
+        case .soft: return 0.45
+        case .strong: return 1
+        }
+    }
+}
+
 struct PreviewState {
+    var quality: FinderQuality = .balanced
     var portrait = true
     var flareMode: FlareMode = .auto
     var flarePoint = CGPoint(x: 0.5, y: 0.5)
@@ -179,7 +201,10 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var isUsingFrontCamera = false
     @Published var permissionDenied = false
     @Published var statusMessage: String?
-    @Published private(set) var portraitAperture: CGFloat = 2.8
+    @Published var portraitBlur: PortraitBlur = .auto
+    @Published var finderQuality: FinderQuality = .balanced {
+        didSet { updatePreview { $0.quality = finderQuality } }
+    }
     let styles = StyleSession()
     private(set) var styleAdjustment: PhotoStyleAdjustment {
         get { styles.value }
@@ -369,7 +394,8 @@ final class CameraModel: NSObject, ObservableObject {
     private var activeCaptureMode: CaptureMode = .portrait
     private var activeCaptureAspectRatio: PhotoAspectRatio = .fourThree
     private var activeCaptureFlashMode: PhotoFlashMode = .off
-    private var activeCaptureAperture: CGFloat = 2.8
+    private var activeBlur: PortraitBlur = .auto
+    private var shotDepthEnabled = true
     private var activeCaptureStyle = PhotoStyleAdjustment()
     private var activeCinematicLensEffect: CinematicLensEffect = .off
     private var guideOrientation: AVCaptureVideoOrientation = .portrait
@@ -500,7 +526,8 @@ final class CameraModel: NSObject, ObservableObject {
         let requestedMode = captureMode
         let requestedAspectRatio = photoAspectRatio
         let requestedFlashMode = photoFlashMode
-        let requestedDepthAperture: CGFloat = portraitAperture
+        let wantsDepth = includeDepthData
+        let requestedBlur = portraitBlur
         let requestedStyle = styleAdjustment
         let reduceNoise = lowLight
         let strength = lensStrength
@@ -532,7 +559,8 @@ final class CameraModel: NSObject, ObservableObject {
             self.activeCaptureMode = requestedMode
             self.activeCaptureAspectRatio = requestedAspectRatio
             self.activeCaptureFlashMode = requestedFlashMode
-            self.activeCaptureAperture = requestedDepthAperture
+            self.activeBlur = wantsDepth ? requestedBlur : .off
+            self.shotDepthEnabled = wantsDepth
             self.shotLowLight = reduceNoise
             self.shotISO = self.videoInput?.device.iso ?? 0
             self.activeCaptureStyle = requestedStyle
@@ -586,7 +614,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         let useDepth = includePortraitData
-            && includeDepthData
+            && shotDepthEnabled
             && photoOutput.isDepthDataDeliverySupported
             && photoOutput.isDepthDataDeliveryEnabled
         if useDepth {
@@ -947,11 +975,6 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-
-    func setPortraitAperture(_ aperture: CGFloat) {
-        let clamped = min(max(aperture, 1.4), 16.0)
-        DispatchQueue.main.async { [weak self] in self?.portraitAperture = clamped }
-    }
 
     func setZoomFactor(_ requestedFactor: CGFloat) {
         guard !livePhotosEnabled else { return }
@@ -1343,7 +1366,8 @@ final class CameraModel: NSObject, ObservableObject {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 200
+            kCGImageSourceThumbnailMaxPixelSize: 768,
+            kCGImageSourceShouldCacheImmediately: true
         ]
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
@@ -1378,37 +1402,56 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    private func cinematicDepthEffectImage(
-        from image: CGImage,
-        photo: AVCapturePhoto,
-        effect: CinematicLensEffect, crop: CGRect
-    ) -> CGImage {
-        let tele = activeCaptureMode == .portrait && activeCaptureZoomFactor >= 1.8
-        let aperture = tele ? min(1, max(0, (16 - activeCaptureAperture) / 13.2)) : 1
-        let scale = min(1.5, CGFloat(max(image.width, image.height)) / 2400)
-        let radius = CGFloat(effect.depthBlurRadius) * shotStrength * scale * aperture
-        let separated = radius > 0 ? separatedBackground(image, photo: photo, radius: radius, crop: crop) : nil
-        if separated == nil && radius > 0 { captureWarning = "Lens look saved without depth separation." }
-        let input = CIImage(cgImage: separated ?? image)
-        var result = lensLook(input, effect: effect, strength: shotStrength)
-        if effect == .anamorphic {
-            let orientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.int32Value ?? (shotVertical ? 6 : 1)
-            result = addStreaks(to: result, original: image, orientation: orientation)
+    // Keep the depth composite, lens, denoise and style in one lazy graph.
+    // Only the final result needs a full-resolution CGImage.
+    private func finishPhoto(_ image: CGImage, photo: AVCapturePhoto, crop: CGRect,
+                             amount: CGFloat, denoise: Double) -> CGImage {
+        let effect = activeCinematicLensEffect
+        let raw = CIImage(cgImage: image)
+        var source = raw
+        if amount > 0 {
+            let radius: CGFloat
+            if effect == .off {
+                let side = min(raw.extent.width, raw.extent.height)
+                radius = side * min(0.029, max(0.014, activeCaptureZoomFactor * 0.008)) * amount
+            } else {
+                let scale = min(1.5, max(raw.extent.width, raw.extent.height) / 2400)
+                radius = CGFloat(effect.depthBlurRadius) * CGFloat(shotStrength) * scale * amount
+            }
+            if let separated = separatedBackground(raw, photo: photo, radius: radius, crop: crop) {
+                source = separated
+            } else {
+                captureWarning = "Depth unavailable. Saved without background blur."
+            }
         }
-        guard let rendered = ciContext.createCGImage(result, from: input.extent) else {
-            captureWarning = "Cinema rendering failed"
-            return separated ?? image
+        if denoise > 0 {
+            source = source.applyingFilter("CINoiseReduction", parameters: [
+                "inputNoiseLevel": 0.012 + 0.036 * denoise, "inputSharpness": 0.32
+            ]).cropped(to: raw.extent)
+        }
+        let orientation = (photo.metadata[kCGImagePropertyOrientation as String] as? NSNumber)?.int32Value ?? (shotVertical ? 6 : 1)
+        let lights = effect == .anamorphic ? captureLights(raw, orientation: orientation) : []
+        let result = gradedImage(source, lens: effect, strength: shotStrength, style: activeCaptureStyle,
+                                 lights: lights, orientation: orientation)
+        guard let rendered = ciContext.createCGImage(result, from: raw.extent) else {
+            captureWarning = "Effects unavailable. Saved the original crop."
+            return image
         }
         return rendered
     }
 
-    private func addStreaks(to input: CIImage, original: CGImage, orientation: Int32) -> CIImage {
-        guard shotFlareMode != .off else { return input }
-        // Work in the displayed frame, including mirrored selfies. Only the glow is
-        // transformed back to sensor coordinates, preserving the original EXIF and depth.
-        let raw = CIImage(cgImage: original)
+    private func gradedImage(_ source: CIImage, lens: CinematicLensEffect, strength: Double,
+                             style: PhotoStyleAdjustment, lights: [SIMD4<Float>], orientation: Int32) -> CIImage {
+        var image = lensLook(source, effect: lens, strength: strength)
+        if lens == .anamorphic && !lights.isEmpty {
+            image = addStreaks(to: image, lights: lights, orientation: orientation, intensity: strength)
+        }
+        return styleImage(style, source: image)
+    }
+
+    private func captureLights(_ raw: CIImage, orientation: Int32) -> [SIMD4<Float>] {
+        guard shotFlareMode != .off else { return [] }
         let upright = raw.oriented(forExifOrientation: orientation)
-        let toSensor = raw.orientationTransform(forExifOrientation: orientation).inverted()
         let extent = upright.extent
         let lights: [SIMD4<Float>]
         if shotFlareMode == .tap {
@@ -1426,9 +1469,16 @@ final class CameraModel: NSObject, ObservableObject {
             }
             lights = PointLights.find(width: width, height: height) { x, y in pixels[y * width + x] }
         }
+        return lights
+    }
+
+    private func addStreaks(to input: CIImage, lights: [SIMD4<Float>], orientation: Int32,
+                            intensity: Double) -> CIImage {
+        let extent = input.oriented(forExifOrientation: orientation).extent
+        let toSensor = input.orientationTransform(forExifOrientation: orientation).inverted()
         var image = input
         for light in lights {
-            let strength = CGFloat(light.z) * shotStrength
+            let strength = CGFloat(light.z) * CGFloat(intensity)
             // A narrow blue core inside a much fainter, shorter halo.
             for (length, thickness, gain) in [(0.36, 0.0028, 1.0), (0.21, 0.011, 0.18)] {
                 let power = strength * gain
@@ -1439,7 +1489,7 @@ final class CameraModel: NSObject, ObservableObject {
                 ]
                 guard let glow = CIFilter(name: "CIRadialGradient", parameters: params)?.outputImage else { continue }
                 let placement = CGAffineTransform(a: extent.width * length / 1000, b: 0, c: 0,
-                    d: max(1.5, extent.width * thickness) / 1000,
+                    d: max(1.0, extent.width * thickness) / 1000,
                     tx: CGFloat(light.x) * extent.width, ty: CGFloat(light.y) * extent.height)
                 let streak = glow.transformed(by: placement.concatenating(toSensor)).cropped(to: input.extent)
                 image = streak.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: image])
@@ -1485,9 +1535,18 @@ final class CameraModel: NSObject, ObservableObject {
                 "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 5200, y: 4)
             ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.05, kCIInputRadiusKey: 1.3])
         case .dream:
-            result = input.clampedToExtent().applyingFilter("CIBloom", parameters: [
-                kCIInputRadiusKey: size / 48, kCIInputIntensityKey: 0.82
-            ]).cropped(to: bounds)
+            // Diffuse only highlights and leave texture in the midtones intact.
+            let scale = min(1, 512 / max(bounds.width, bounds.height))
+            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            let bloom = small.applyingFilter("CIColorControls", parameters: [
+                kCIInputContrastKey: 2.0, kCIInputBrightnessKey: -0.34,
+                kCIInputSaturationKey: 0.72
+            ]).applyingFilter("CIColorClamp").clampedToExtent()
+                .applyingGaussianBlur(sigma: max(1, size * scale / 34))
+                .cropped(to: small.extent)
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -1.45])
+                .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+            result = bloom.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: input])
         case .anamorphic:
             // Cool toe, neutral whites and a soft edge roll-off remain even in diffuse light.
             result = input.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0.86])
@@ -1503,8 +1562,7 @@ final class CameraModel: NSObject, ObservableObject {
         ]).cropped(to: bounds)
     }
 
-    private func separatedBackground(_ image: CGImage, photo: AVCapturePhoto, radius: CGFloat, crop: CGRect) -> CGImage? {
-        let input = CIImage(cgImage: image)
+    private func separatedBackground(_ input: CIImage, photo: AVCapturePhoto, radius: CGFloat, crop: CGRect) -> CIImage? {
         let mask: CIImage
         if let matte = photo.portraitEffectsMatte {
             mask = depthImage(matching: input, from: matte.mattingImage, crop: crop)
@@ -1533,57 +1591,38 @@ final class CameraModel: NSObject, ObservableObject {
                 "inputBiasVector": CIVector(x: -5, y: -5, z: -5, w: 0)
             ]).applyingFilter("CIColorClamp").applyingGaussianBlur(sigma: 3)
         } else { return nil }
-        if activeCinematicLensEffect == .off {
-            // Render round defocus highlights at bounded resolution. Keep subject detail at capture resolution.
-            let scale = min(1, 960 / max(input.extent.width, input.extent.height))
-            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let background = small.clampedToExtent()
-                .applyingFilter("CIDiscBlur", parameters: [kCIInputRadiusKey: radius * scale])
-                .cropped(to: small.extent)
-                .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-            let edge = mask.clampedToExtent().applyingGaussianBlur(sigma: 0.8).cropped(to: input.extent)
-            let composite = input.applyingFilter("CIBlendWithMask", parameters: [
-                kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: background
-            ])
-            return ciContext.createCGImage(composite, from: input.extent)
-        }
+        // Grow foreground protection slightly before feathering the silhouette.
+        let feather = max(0.65, min(2.2, radius * 0.075))
+        let edge = mask.clampedToExtent()
+            .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: feather])
+            .applyingGaussianBlur(sigma: feather).cropped(to: input.extent)
         let oval = activeCinematicLensEffect == .anamorphic
-        let upright = shotVertical
+        let upright = shotVertical && input.extent.width > input.extent.height
         let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.52 : 1, y: oval && !upright ? 0.52 : 1)
-        let scale = min(1, 1280 / max(input.extent.width, input.extent.height))
+        let cinema = activeCinematicLensEffect != .off
+        let limit: CGFloat = cinema ? 1280 : 960
+        let scale = min(1, limit / max(input.extent.width, input.extent.height))
         let transform = squeeze.scaledBy(x: scale, y: scale)
         let reduced = input.transformed(by: transform)
         var defocus = reduced.clampedToExtent().applyingFilter("CIDiscBlur", parameters: [
-            kCIInputRadiusKey: max(0.5, radius * scale * 1.55)
+            kCIInputRadiusKey: max(0.5, radius * scale * (cinema ? 1.55 : 1))
         ]).cropped(to: reduced.extent)
         if activeCinematicLensEffect == .swirl {
             let bounds = reduced.extent
             defocus = defocus.clampedToExtent().applyingFilter("CITwirlDistortion", parameters: [
                 kCIInputCenterKey: CIVector(x: bounds.midX, y: bounds.midY),
                 kCIInputRadiusKey: max(bounds.width, bounds.height) * 0.65,
-                kCIInputAngleKey: 0.22 * shotStrength
+                kCIInputAngleKey: 0.09 * shotStrength
             ]).cropped(to: bounds)
         }
         let background = defocus.transformed(by: transform.inverted())
         let result = input.applyingFilter("CIBlendWithMask", parameters: [
-            kCIInputMaskImageKey: mask, kCIInputBackgroundImageKey: background
+            kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: background
         ])
-        return ciContext.createCGImage(result, from: input.extent)
+        return result.cropped(to: input.extent)
     }
 
-    private func applyStyleAdjustment(_ adjustment: PhotoStyleAdjustment, to image: CGImage, noise: Double) -> CGImage {
-        guard !adjustment.isNeutral || noise > 0 else { return image }
-        var source = CIImage(cgImage: image)
-        if noise > 0 {
-            source = source.applyingFilter("CINoiseReduction", parameters: [
-                "inputNoiseLevel": 0.012 + 0.036 * noise, "inputSharpness": 0.32
-            ])
-        }
-        let styled = styleImage(adjustment, source: source)
-        return ciContext.createCGImage(styled, from: source.extent) ?? image
-    }
-
-    private func styleImage(_ adjustment: PhotoStyleAdjustment, source: CIImage, preview: Bool = false) -> CIImage {
+    private func styleImage(_ adjustment: PhotoStyleAdjustment, source: CIImage) -> CIImage {
         guard !adjustment.isNeutral else { return source }
         var output = source
         if abs(adjustment.tone) > 0.5, let curve = CIFilter(name: "CIToneCurve") {
@@ -1643,13 +1682,11 @@ final class CameraModel: NSObject, ObservableObject {
         switch adjustment.look {
         case .standard: break
         case .soft:
-            if preview {
-                output = output.clampedToExtent().applyingGaussianBlur(sigma: strength * 0.85).cropped(to: bounds)
-            } else {
-                output = output.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": strength * 0.09, "inputSharpness": 0.15])
-            }
+            output = output.applyingFilter("CINoiseReduction", parameters: [
+                "inputNoiseLevel": strength * 0.09, "inputSharpness": 0.15
+            ])
         case .glow:
-            output = output.clampedToExtent().applyingFilter("CIBloom", parameters: [kCIInputRadiusKey: bounds.width / 90, kCIInputIntensityKey: strength]).cropped(to: bounds)
+            output = output.clampedToExtent().applyingFilter("CIBloom", parameters: [kCIInputRadiusKey: max(bounds.width, bounds.height) / 90, kCIInputIntensityKey: strength]).cropped(to: bounds)
         case .film:
             output = output.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1 + strength * 0.22, kCIInputSaturationKey: 1 - strength * 0.28])
         }
@@ -1674,7 +1711,9 @@ final class CameraModel: NSObject, ObservableObject {
         let exif = photo.metadata[kCGImagePropertyExifDictionary as String] as? [String: Any]
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? Double(shotISO)
         let denoise = shotLowLight && activeCaptureStyle.look != .soft ? min(1, max(0, (iso - 500) / 1500)) : 0
-        guard denoise > 0 || factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
+        let cinema = activeCinematicLensEffect != .off
+        let amount = portrait ? activeBlur.amount(zoom: factor, cinema: cinema) : (cinema && shotDepthEnabled ? CGFloat(1) : 0)
+        guard amount > 0 || denoise > 0 || factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
             return photo.fileDataRepresentation()
         }
         guard let primaryImage = photo.cgImageRepresentation() else {
@@ -1683,7 +1722,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
 
         let sourceAspectRatio = CGFloat(primaryImage.width) / CGFloat(primaryImage.height)
-        let targetAspectRatio = aspectRatio.value
+        let targetAspectRatio = sourceAspectRatio >= 1 ? aspectRatio.value : 1 / aspectRatio.value
         var cropWidth = 1.0
         var cropHeight = 1.0
         if sourceAspectRatio > targetAspectRatio {
@@ -1714,24 +1753,12 @@ final class CameraModel: NSObject, ObservableObject {
             captureWarning = "Saved original without crop"
             return photo.fileDataRepresentation()
         }
-        let depthProcessedImage: CGImage
-        if activeCinematicLensEffect != .off {
-            depthProcessedImage = cinematicDepthEffectImage(from: croppedImage, photo: photo,
-                effect: activeCinematicLensEffect, crop: normalizedCrop)
-        } else if portrait && factor >= 1.8, activeCaptureAperture < 15.95 {
-            let side = CGFloat(min(croppedImage.width, croppedImage.height))
-            let amount = min(1, (16 - activeCaptureAperture) / 14.6)
-            let radius = side * min(0.032, factor * 0.009) * amount
-            if let separated = separatedBackground(croppedImage, photo: photo, radius: radius, crop: normalizedCrop) {
-                depthProcessedImage = separated
-            } else {
-                depthProcessedImage = croppedImage
-                captureWarning = "Tele crop saved without simulated blur"
-            }
+        let styledImage: CGImage
+        if amount == 0 && !cinema && activeCaptureStyle.isNeutral && denoise == 0 {
+            styledImage = croppedImage
         } else {
-            depthProcessedImage = croppedImage
+            styledImage = finishPhoto(croppedImage, photo: photo, crop: normalizedCrop, amount: amount, denoise: denoise)
         }
-        let styledImage = applyStyleAdjustment(activeCaptureStyle, to: depthProcessedImage, noise: denoise)
 
         var depthAuxiliaryInfo: (CFString, CFDictionary)?
         if let depth = photo.depthData {
@@ -2127,19 +2154,19 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         let hot = thermal == .serious || thermal == .critical
         let constrained = state.economy || hot || ProcessInfo.processInfo.isLowPowerModeEnabled
-        let interval = hot ? 1.0 / 10 : (constrained ? 1.0 / 15 : 1.0 / 30)
+        let interval = hot ? 1.0 / 10 : (constrained || state.busy ? 1.0 / 15 : 1.0 / 30)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         let tick = timestamp.isFinite ? timestamp : now
-        if state.meter && !hot && !state.editing && now - lastMeter > (constrained ? 0.6 : 0.2) {
+        if state.meter && !state.busy && !hot && !state.editing && now - lastMeter > (constrained ? 0.6 : 0.2) {
             lastMeter = now
             measure(buffer)
         }
         // Do not discard a second Portrait frame when the depth camera cadence
         // fluctuates around 30 Hz. The renderer already bounds work in flight.
-        let nativeCadence = state.portrait && !constrained
+        let nativeCadence = state.portrait && !constrained && !state.busy && state.quality != .detail
         if state.effects && (nativeCadence || tick < lastPreview || tick - lastPreview >= interval - 0.002) {
             lastPreview = tick
-            drawEffects(buffer, state: state, hot: hot, constrained: constrained)
+            drawEffects(buffer, state: state)
         }
         guard !state.busy, !state.editing, !hot, eyes || warnings,
               now - lastAnalysis >= (constrained || (state.portrait && state.effects) ? 1.5 : (state.effects ? 0.9 : 0.5)),
@@ -2158,7 +2185,9 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         guideQueue.async { [weak self] in
             guard let self, self.editingFrame != nil, !self.refreshPending else { return }
             self.refreshPending = true
-            let delay = max(0, 1.0 / 60 - (CACurrentMediaTime() - self.lastDraw))
+            let quality = self.previewLock.withLock { self.previewState.quality }
+            let fps: Double = quality == .smooth ? 60 : (quality == .detail ? 30 : 45)
+            let delay = max(0, 1 / fps - (CACurrentMediaTime() - self.lastDraw))
             self.guideQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
                 self.refreshPending = false
@@ -2167,24 +2196,19 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                       let frame = self.editingFrame, CACurrentMediaTime() - self.lastDraw >= 0.014,
                       !ProcessInfo.processInfo.isLowPowerModeEnabled,
                       ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return }
-                self.drawEffects(frame, state: state, hot: false, constrained: false)
+                self.drawEffects(frame, state: state)
             }
         }
     }
 
-    private func drawEffects(_ buffer: CVPixelBuffer, state: PreviewState, hot: Bool, constrained: Bool) {
+    private func drawEffects(_ buffer: CVPixelBuffer, state: PreviewState) {
         lastDraw = CACurrentMediaTime()
-        effectDisplay.draw(buffer: buffer, state: state) { [self] in
-            let full = CIImage(cvPixelBuffer: buffer)
-            let factor = max(1, state.zoom)
-            let rect = full.extent.insetBy(dx: full.extent.width * (1 - 1/factor) / 2,
-                                           dy: full.extent.height * (1 - 1/factor) / 2)
-            let input = full.cropped(to: rect).transformed(by: CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
-            let limit: CGFloat = hot ? 352 : (constrained ? 448 : (state.portrait ? 544 : (state.editing ? 576 : 704)))
-            let scale = min(1, limit / max(input.extent.width, input.extent.height))
-            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            let display = state.hidden ? small : lensLook(small, effect: state.lens, strength: state.lensStrength)
-            var result = state.hidden ? small : styleImage(state.style, source: display, preview: true)
+        effectDisplay.draw(buffer: buffer, state: state) { [self] small, points in
+            // The guide buffer is already oriented. Its luma rows start at the top,
+            // while Core Image places the origin at the lower left.
+            let lights = points.map { SIMD4<Float>($0.x, 1 - $0.y, $0.z, 0) }
+            var result = state.hidden ? small : gradedImage(small, lens: state.lens, strength: state.lensStrength,
+                                                           style: state.style, lights: lights, orientation: 1)
             if state.peaking {
                 let edges = small.applyingFilter("CIEdges", parameters: ["inputIntensity": 3.0])
                     .applyingFilter("CIColorControls", parameters: ["inputSaturation": 0, "inputContrast": 4])

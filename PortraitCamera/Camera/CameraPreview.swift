@@ -184,7 +184,8 @@ final class EffectDisplay {
         }
     }
 
-    func draw(buffer: CVPixelBuffer, state: PreviewState, fallback: @escaping () -> CIImage) {
+    func draw(buffer: CVPixelBuffer, state: PreviewState,
+              filters: @escaping (CIImage, [SIMD4<Float>]) -> CIImage) {
         guard let context, let queue, slot.wait(timeout: .now()) == .success else { return }
         renderQueue.async { [self] in
             autoreleasepool {
@@ -192,11 +193,30 @@ final class EffectDisplay {
                     slot.signal()
                     return
                 }
-                if !encode(buffer, state: state, target: drawable.texture, command: command) {
-                    render(fallback, context: context, drawable: drawable, command: command)
+                let lights = lightPositions(buffer, state: state, target: drawable.texture)
+                // Only Smooth opts into the cheaper single-pass approximation.
+                if state.quality != .smooth || !encode(buffer, state: state, lights: lights,
+                                                        target: drawable.texture, command: command) {
+                    let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
+                    let source = CIImage(cvPixelBuffer: buffer)
+                    let scale = max(target.width / source.extent.width, target.height / source.extent.height) * state.zoom
+                    let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
+                        tx: target.midX - source.extent.midX * scale, ty: target.midY - source.extent.midY * scale)
+                    let framed = source.transformed(by: transform).cropped(to: target)
+                    let result = filters(framed, lights)
+                    let destination = CIRenderDestination(mtlTexture: drawable.texture, commandBuffer: command)
+                    destination.colorSpace = colorSpace
+                    do {
+                        _ = try context.startTask(toRender: result, from: target, to: destination, at: .zero)
+                    } catch {
+                        context.render(result, to: drawable.texture, commandBuffer: command, bounds: target, colorSpace: colorSpace)
+                    }
                 }
                 command.present(drawable)
-                command.addCompletedHandler { [slot] _ in slot.signal() }
+                command.addCompletedHandler { [slot, buffer] _ in
+                    withExtendedLifetime(buffer) {}
+                    slot.signal()
+                }
                 command.commit()
             }
         }
@@ -262,7 +282,18 @@ final class EffectDisplay {
         return detected
     }
 
-    private func encode(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture,
+    private func lightPositions(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture) -> [SIMD4<Float>] {
+        guard !state.hidden, state.lens == .anamorphic else { return [] }
+        switch state.flareMode {
+        case .off: return []
+        case .auto: return previewLights(buffer, target: target, zoom: state.zoom)
+        case .tap:
+            let x = state.mirrored ? 1 - state.flarePoint.x : state.flarePoint.x
+            return [SIMD4(Float(x), Float(state.flarePoint.y), 1, 0)]
+        }
+    }
+
+    private func encode(_ buffer: CVPixelBuffer, state: PreviewState, lights: [SIMD4<Float>], target: MTLTexture,
                         command: MTLCommandBuffer) -> Bool {
         guard let pipeline, let cache, !state.hidden,
               let table = lookup(state.style.cube, device: target.device),
@@ -290,17 +321,7 @@ final class EffectDisplay {
             SIMD4<Float>(Float(style.mix), state.peaking ? 1 : 0, 0, 0),
             .zero, .zero, .zero
         ]
-        if state.lens == .anamorphic {
-            switch state.flareMode {
-            case .auto:
-                let lights = previewLights(buffer, target: target, zoom: state.zoom)
-                for (i, point) in lights.prefix(2).enumerated() { params[4 + i] = point }
-            case .tap:
-                let x = state.mirrored ? 1 - state.flarePoint.x : state.flarePoint.x
-                params[4] = SIMD4(Float(x), Float(state.flarePoint.y), 1, 0)
-            case .off: break
-            }
-        }
+        for (i, point) in lights.prefix(2).enumerated() { params[4 + i] = point }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(y, index: 0)
         encoder.setTexture(uv, index: 1)
@@ -316,17 +337,6 @@ final class EffectDisplay {
         return true
     }
 
-    private func render(_ makeImage: () -> CIImage, context: CIContext,
-                        drawable: CAMetalDrawable, command: MTLCommandBuffer) {
-        let input = makeImage()
-        let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
-        let scale = max(target.width / input.extent.width, target.height / input.extent.height)
-        let resized = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let centered = resized.transformed(by: CGAffineTransform(
-            translationX: target.midX - resized.extent.midX, y: target.midY - resized.extent.midY))
-        let frame = centered.cropped(to: target)
-        context.render(frame, to: drawable.texture, commandBuffer: command, bounds: target, colorSpace: colorSpace)
-    }
 }
 
 struct EffectSurface: UIViewRepresentable {
@@ -339,11 +349,11 @@ struct EffectSurface: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             guard let output, bounds.width > 0, bounds.height > 0 else { return }
-            let scale = min(2, limit / max(bounds.width, bounds.height))
+            let scale = min(traitCollection.displayScale, limit / max(bounds.width, bounds.height))
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             output.frame = bounds
-            let size = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
+            let size = CGSize(width: max(1, (bounds.width * scale).rounded()), height: max(1, (bounds.height * scale).rounded()))
             if output.drawableSize != size { output.drawableSize = size }
             CATransaction.commit()
         }

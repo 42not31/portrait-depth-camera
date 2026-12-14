@@ -80,6 +80,30 @@ enum PhotoAspectRatio: String, CaseIterable, Identifiable {
     }
 }
 
+enum FinderQuality: String, CaseIterable, Identifiable {
+    case smooth = "Smooth"
+    case balanced = "Balanced"
+    case detail = "Detail"
+
+    var id: Self { self }
+
+    func pixels(portrait: Bool) -> CGFloat {
+        switch self {
+        case .smooth: return portrait ? 512 : 640
+        case .balanced: return portrait ? 640 : 768
+        case .detail: return portrait ? 896 : 1080
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .smooth: return "Uses a lighter approximation of effects for faster framing."
+        case .balanced: return "Uses the photo filters at a moderate preview resolution."
+        case .detail: return "Uses the photo filters at higher resolution. Uses more power."
+        }
+    }
+}
+
 enum MenuDisplayStyle: String, CaseIterable, Identifiable {
     case iconsAndText
     case iconsOnly
