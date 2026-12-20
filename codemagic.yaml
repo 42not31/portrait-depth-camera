@@ -11,8 +11,18 @@ workflows:
       - name: Build unsigned iPhoneOS app
         script: |
           set -euo pipefail
+          # Xcode can ship a metal launcher without the actual compiler.
+          set --
+          if ! xcrun --sdk iphoneos metal --version; then
+            echo "Installing the Metal compiler for the selected Xcode"
+            xcodebuild -downloadComponent MetalToolchain || echo "Checking compiler after download failure"
+            if ! xcrun --sdk iphoneos metal --version; then
+              echo "WARNING: Metal compiler unavailable. Smooth preview will use Core Image."
+              set -- "EXCLUDED_SOURCE_FILE_NAMES=Preview.metal"
+            fi
+          fi
           rm -rf build Payload PortraitCamera-unsigned.ipa SHA256SUMS.txt
-          xcodebuild \
+          xcodebuild "$@" \
             -project PortraitCamera.xcodeproj \
             -scheme PortraitCamera \
             -configuration Release \
