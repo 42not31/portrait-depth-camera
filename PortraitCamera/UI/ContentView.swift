@@ -177,7 +177,7 @@ struct ContentView: View {
         .background(Color.black.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .tint(accent)
-        .transaction { if reduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
+        .transaction { if reduceMotion || !camera.tests.allows(.motion) { $0.animation = nil; $0.disablesAnimations = true } }
         .overlay {
             if camera.permissionDenied {
                 permissionCard
@@ -198,7 +198,7 @@ struct ContentView: View {
                 }.padding(.top, 58)
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: camera.isCapturing) { _, active in active }
+        .sensoryFeedback(.impact(weight: .light), trigger: camera.isCapturing) { _, active in active && camera.tests.allows(.shutterHaptic) }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: editing)
         .onChange(of: quality, initial: true) { _, value in camera.finderQuality = value }
         .onChange(of: previewLayoutKey) { _, _ in focusPoint = nil }
@@ -242,7 +242,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: camera.isCapturing) { active in
-            guard active else { return }
+            guard active, camera.tests.allows(.shutterFlash) else { return }
             withAnimation(.easeOut(duration: 0.12)) { showCaptureFeedback = true }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 withAnimation(.easeIn(duration: 0.2)) { showCaptureFeedback = false }
@@ -283,16 +283,18 @@ struct ContentView: View {
                     isMirrored: camera.isUsingFrontCamera && settings.mirrorFrontCamera,
                     onTap: { viewPoint, devicePoint in
                         guard crop.contains(viewPoint) else { return }
-                        if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap {
+                        if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap,
+                           camera.tests.allows(.lens), camera.tests.allows(.streaks) {
                             camera.flarePoint = CGPoint(x: (viewPoint.x - crop.minX) / crop.width,
                                                         y: (viewPoint.y - crop.minY) / crop.height)
+                            return
                         }
-                        guard !camera.manualControlsEnabled else { return }
+                        guard camera.tests.allows(.tapFocus), !camera.manualControlsEnabled else { return }
                         camera.focus(at: devicePoint)
                         focusPoint = viewPoint
                         focusAnimationID = UUID()
                     },
-                    onZoomChanged: camera.livePhotosEnabled ? nil : { factor in
+                    onZoomChanged: camera.livePhotosEnabled || !camera.tests.allows(.pinch) ? nil : { factor in
                         camera.setZoomFactor(factor)
                     },
                 )
@@ -333,11 +335,11 @@ struct ContentView: View {
                     VStack {
                         if camera.configuring {
                             ProgressView().padding(10).camProGlass(Circle())
-                        } else if !editing, let badge = pipelineBadge {
-                            Text(badge).font(.caption2.bold()).foregroundStyle(accent)
+                        } else if !editing && (camera.tests.active || pipelineBadge != nil) {
+                            Text(testBadge).font(.caption2.bold()).foregroundStyle(accent)
                                 .padding(10).camProGlass(Capsule())
                         }
-                        if !editing && camera.portraitWarningsEnabled, let hint = camera.portraitHint {
+                        if !editing && camera.tests.allows(.analysis) && camera.portraitWarningsEnabled, let hint = camera.portraitHint {
                             Text(hint).font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12).frame(minHeight: 36)
                                 .camProGlass(Capsule())
@@ -348,7 +350,7 @@ struct ContentView: View {
                     .opacity(panelOpen ? 0 : 1).allowsHitTesting(false)
                 }
                 .overlay(alignment: .topLeading) {
-                    if camera.meter && !camera.livePhotosEnabled && !editing {
+                    if camera.tests.allows(.histogram) && camera.meter && !camera.livePhotosEnabled && !editing {
                         ExposureGraph(camera: camera).padding(.leading, 12).padding(.top, wide || landscape ? 62 : 12)
                             .allowsHitTesting(false)
                     }
@@ -469,13 +471,19 @@ struct ContentView: View {
         }
     }
 
+    private var testBadge: String {
+        let test = camera.tests.active ? "TEST · \(camera.tests.disabled.count) OFF" : nil
+        return [test, pipelineBadge].compactMap { $0 }.joined(separator: "   ")
+    }
+
     private var pipelineBadge: String? {
-        if camera.captureMode == .portrait && camera.cinematicLensEffect == .off {
+        if camera.captureMode == .portrait && (camera.cinematicLensEffect == .off || !camera.tests.allows(.lens)) {
             if !camera.includeDepthData || !camera.depthCaptureAvailable { return "DEPTH OFF" }
+            if !camera.tests.allows(.depthBlur) { return "DEPTH ONLY" }
             if camera.portraitBlur != .auto { return camera.portraitBlur == .off ? "DEPTH ONLY" : camera.portraitBlur.rawValue.uppercased() + " BLUR" }
         }
-        if camera.cinematicLensEffect != .off {
-            let suffix = camera.hideGrade ? " · ON SAVE" : (camera.depthCaptureAvailable && camera.includeDepthData ? "" : " · LOOK ONLY")
+        if camera.cinematicLensEffect != .off && camera.tests.allows(.lens) {
+            let suffix = camera.hideGrade || !camera.tests.allows(.lensPreview) ? " · ON SAVE" : (camera.depthCaptureAvailable && camera.includeDepthData && camera.tests.allows(.depthBlur) ? "" : " · LOOK ONLY")
             return camera.cinematicLensEffect.rawValue.uppercased() + suffix
         }
         guard camera.captureMode == .photo else { return nil }
@@ -660,6 +668,7 @@ struct ContentView: View {
     private func shoot() {
         if countdown != nil { cancelTimer(); return }
         dismissMenu()
+        guard camera.canSavePhotos() else { return }
         guard timerSeconds > 0 || interval > 0 else { camera.capturePhoto(); return }
         seriesLeft = interval > 0 ? sequenceCount : 1
         remaining = timerSeconds

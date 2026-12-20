@@ -116,6 +116,48 @@ enum PortraitBlur: String, CaseIterable, Identifiable {
     }
 }
 
+// Persist only overrides. New stages default to the normal camera behaviour.
+enum CameraStage: String, CaseIterable {
+    case tone, colour, palette, highlights, vibrance, lut, texture, grain
+    case lens, streaks, depthBlur, denoise, editable
+    case stylePreview, lensPreview, redraw, analysis, histogram, peaking, eyeTracking, fastShader, nativeFPS
+    case pinch, tapFocus, shutterFlash, shutterHaptic, motion
+}
+
+struct CameraTests {
+    private static let key = "campro.testOverrides.v1"
+    var disabled = Set<CameraStage>()
+    var paused = false
+    var active: Bool { !paused && !disabled.isEmpty }
+
+    static func load() -> Self {
+        let names = UserDefaults.standard.stringArray(forKey: key) ?? []
+        return Self(disabled: Set(names.compactMap { CameraStage(rawValue: $0) }),
+                    paused: UserDefaults.standard.bool(forKey: key + ".paused"))
+    }
+
+    func save() {
+        UserDefaults.standard.set(disabled.map { $0.rawValue }.sorted(), forKey: Self.key)
+        UserDefaults.standard.set(paused, forKey: Self.key + ".paused")
+    }
+
+    func allows(_ stage: CameraStage) -> Bool { paused || !disabled.contains(stage) }
+
+    func adjusted(_ original: PhotoStyleAdjustment) -> PhotoStyleAdjustment {
+        guard active else { return original }
+        var style = original
+        if !allows(.tone) { style.tone = 0 }
+        if !allows(.colour) { style.color = 0 }
+        if !allows(.palette) { style.palette = 50 }
+        if !allows(.highlights) { style.highlights = 0 }
+        if !allows(.vibrance) { style.vibrance = 0 }
+        if !allows(.lut) { style.cube = nil }
+        if !allows(.texture) { style.look = .standard }
+        if !allows(.grain) { style.grain = 0 }
+        return style
+    }
+}
+
 struct PreviewState {
     var quality: FinderQuality = .balanced
     var portrait = true
@@ -140,8 +182,11 @@ struct PreviewState {
     var switching = false
     var visible = false
 
+    var fastShader = true
+    var nativeFPS = true
+    var redraw = true
     var cachesPortraitFrame: Bool {
-        portrait && visible && editing && !live && !switching && !busy && !hidden
+        redraw && portrait && visible && editing && !live && !switching && !busy && !hidden
     }
 
     var effects: Bool {
@@ -151,11 +196,41 @@ struct PreviewState {
 
 final class CameraModel: NSObject, ObservableObject {
     private let previewLock = NSLock()
+    @Published var tests = CameraTests.load() {
+        didSet {
+            tests.save()
+            syncTests()
+        }
+    }
+
+    private func syncTests() {
+        let options = tests
+        if !options.allows(.analysis) { portraitHint = nil }
+        updatePreview { _ in previewOptions = options }
+    }
+
+    // Keep unmodified choices so pausing a test restores the look immediately.
+    private var previewOptions = CameraTests()
+    private var originalPreview = PreviewState()
     private var previewState = PreviewState()
     private func updatePreview(_ change: (inout PreviewState) -> Void) {
         let releaseFrame = previewLock.withLock {
             let wasEditing = previewState.cachesPortraitFrame
-            change(&previewState)
+            change(&originalPreview)
+            previewState = originalPreview
+            let options = previewOptions
+            if options.active {
+                previewState.style = options.allows(.stylePreview) ? options.adjusted(originalPreview.style) : .neutral
+                if !options.allows(.lens) || !options.allows(.lensPreview) { previewState.lens = .off }
+                if !options.allows(.streaks) { previewState.flareMode = .off }
+                if !options.allows(.analysis) { previewState.warnings = false }
+                if !options.allows(.eyeTracking) { previewState.eyes = false }
+                previewState.fastShader = options.allows(.fastShader)
+                previewState.nativeFPS = options.allows(.nativeFPS)
+                if !options.allows(.peaking) { previewState.peaking = false }
+                if !options.allows(.histogram) { previewState.meter = false }
+                previewState.redraw = options.allows(.redraw)
+            }
             return wasEditing && !previewState.cachesPortraitFrame
         }
         if releaseFrame {
@@ -210,10 +285,10 @@ final class CameraModel: NSObject, ObservableObject {
         get { styles.value }
         set {
             guard newValue != styles.value else { return }
-            if newValue.isNeutral != styles.value.isNeutral { objectWillChange.send() }
+            if tests.adjusted(newValue).isNeutral != tests.adjusted(styles.value).isNeutral { objectWillChange.send() }
             styles.value = newValue
             updatePreview { $0.style = newValue }
-            if captureMode == .portrait { refreshPortraitStyle() }
+            if captureMode == .portrait && tests.allows(.redraw) && tests.allows(.stylePreview) { refreshPortraitStyle() }
         }
     }
     private(set) var selectedPhotoStyle: PhotoStylePreset? {
@@ -335,6 +410,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
     private var shotFlareMode: FlareMode = .auto
     private var shotFlarePoint = CGPoint.zero
+    private var shotTests = CameraTests()
     private var shotStrength = 0.75
     private var shotVertical = false
     private let visionQueue = DispatchQueue(label: "camera.faces", qos: .utility)
@@ -408,6 +484,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        syncTests()
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         updateOrientation(for: UIDevice.current.orientation)
         orientationObserver = NotificationCenter.default.addObserver(
@@ -519,8 +596,28 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
+    func canSavePhotos() -> Bool {
+        let permission = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        guard permission == .authorized || permission == .limited else {
+            if permission == .notDetermined {
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] result in
+                    DispatchQueue.main.async {
+                        self?.statusMessage = result == .authorized || result == .limited
+                            ? "Ready. Tap the shutter again." : "Allow Photos access in Settings to save."
+                    }
+                }
+            } else {
+                statusMessage = "Allow Photos access in Settings to save."
+            }
+            return false
+        }
+        return true
+    }
+
     func capturePhoto() {
         guard isConfigured, isRunning, !isCapturing, !configuring, !saveQueueFull else { return }
+        guard canSavePhotos() else { return }
+        let options = tests
         isCapturing = true
         statusMessage = nil
         let requestedMode = captureMode
@@ -528,12 +625,13 @@ final class CameraModel: NSObject, ObservableObject {
         let requestedFlashMode = photoFlashMode
         let wantsDepth = includeDepthData
         let requestedBlur = portraitBlur
-        let requestedStyle = styleAdjustment
-        let reduceNoise = lowLight
+        let requestedStyle = options.adjusted(styleAdjustment)
+        let reduceNoise = lowLight && options.allows(.denoise)
         let strength = lensStrength
         let wantsRaw = rawEnabled
-        let requestedCinematicEffect = cinematicLensEffect
-        let flare = (flareMode, flarePoint)
+        let requestedCinematicEffect: CinematicLensEffect = options.allows(.lens) ? cinematicLensEffect : .off
+        let flare = (options.allows(.streaks) ? flareMode : FlareMode.off, flarePoint)
+        let styleMotion = styleLiveMotion && options.allows(.editable)
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -553,7 +651,8 @@ final class CameraModel: NSObject, ObservableObject {
             self.requestedRaw = wantsRaw && requestedMode == .photo && !self.liveRequested
                 && !self.autoPortraitInput && self.lensRecipe == .off && self.activeCameraPosition == .back
             self.captureWarning = nil
-            self.styleThisMovie = self.styleLiveMotion
+            self.shotTests = options
+            self.styleThisMovie = styleMotion
             self.applyVideoOrientation()
             self.activeCaptureZoomFactor = self.softwareZoomFactor
             self.activeCaptureMode = requestedMode
@@ -1287,7 +1386,6 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func saveToPhotos(data original: Data, motion: Data? = nil, liveFallback: Bool = false, queuedStill: Bool = false, warning: String? = nil, raw: Data? = nil) {
 
-        var pairedMotion = motion
         let data: Data
         let styleWarning: String?
         do {
@@ -1300,11 +1398,11 @@ final class CameraModel: NSObject, ObservableObject {
             data = original
             styleWarning = liveFallback ? "Live motion unavailable. Still photo saved." : nil
         } catch {
+            // Preserve a native motion companion if adding the still style map fails.
             data = original
-            pairedMotion = nil
             styleWarning = "Photo saved. Editable Styles unavailable."
         }
-        writeAsset(data, video: pairedMotion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill, raw: raw)
+        writeAsset(data, video: motion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill, raw: raw)
     }
 
     private func writeAsset(_ data: Data, video: Data?, styleWarning: String?, queuedStill: Bool = false, raw: Data? = nil) {
@@ -1712,7 +1810,8 @@ final class CameraModel: NSObject, ObservableObject {
         let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [NSNumber])?.first?.doubleValue ?? Double(shotISO)
         let denoise = shotLowLight && activeCaptureStyle.look != .soft ? min(1, max(0, (iso - 500) / 1500)) : 0
         let cinema = activeCinematicLensEffect != .off
-        let amount = portrait ? activeBlur.amount(zoom: factor, cinema: cinema) : (cinema && shotDepthEnabled ? CGFloat(1) : 0)
+        let blur = portrait ? activeBlur.amount(zoom: factor, cinema: cinema) : (cinema && shotDepthEnabled ? CGFloat(1) : 0)
+        let amount: CGFloat = shotTests.allows(.depthBlur) ? blur : 0
         guard amount > 0 || denoise > 0 || factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
             return photo.fileDataRepresentation()
         }
@@ -2101,7 +2200,11 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
                     if let movie = try? Data(contentsOf: url), !movie.isEmpty {
                         writeAsset(still, video: movie, styleWarning: "Saved native Live Photo")
                     } else {
-                        saveToPhotos(data: still, liveFallback: true)
+                        if styleThisMovie {
+                            saveToPhotos(data: still, liveFallback: true)
+                        } else {
+                            writeAsset(still, video: nil, styleWarning: "Motion unavailable. Still saved.")
+                        }
                     }
                 }
             }
@@ -2118,6 +2221,7 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             return
         }
         pendingStill = nil
+        let addStyles = shotTests.allows(.editable)
         let warning = requestedRaw && raw == nil ? "DNG unavailable. Saved processed photo." : captureWarning
         sessionQueue.async {
             self.savesInProgress += 1
@@ -2129,7 +2233,11 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             }
             self.saveQueue.async {
                 autoreleasepool {
-                    self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
+                    if addStyles {
+                        self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
+                    } else {
+                        self.writeAsset(original, video: nil, styleWarning: warning, queuedStill: true, raw: raw)
+                    }
                 }
             }
         }
@@ -2154,7 +2262,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         let thermal = ProcessInfo.processInfo.thermalState
         let hot = thermal == .serious || thermal == .critical
         let constrained = state.economy || hot || ProcessInfo.processInfo.isLowPowerModeEnabled
-        let interval = hot ? 1.0 / 10 : (constrained || state.busy ? 1.0 / 15 : 1.0 / 30)
+        let interval = hot ? 1.0 / 10 : (constrained || state.busy || !state.nativeFPS ? 1.0 / 15 : 1.0 / 30)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         let tick = timestamp.isFinite ? timestamp : now
         if state.meter && !state.busy && !hot && !state.editing && now - lastMeter > (constrained ? 0.6 : 0.2) {
@@ -2163,7 +2271,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         // Do not discard a second Portrait frame when the depth camera cadence
         // fluctuates around 30 Hz. The renderer already bounds work in flight.
-        let nativeCadence = state.portrait && !constrained && !state.busy && state.quality != .detail
+        let nativeCadence = state.nativeFPS && state.portrait && !constrained && !state.busy && state.quality != .detail
         if state.effects && (nativeCadence || tick < lastPreview || tick - lastPreview >= interval - 0.002) {
             lastPreview = tick
             drawEffects(buffer, state: state)
@@ -2192,7 +2300,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                 guard let self else { return }
                 self.refreshPending = false
                 let state = self.previewLock.withLock { self.previewState }
-                guard state.cachesPortraitFrame, state.effects, !state.economy,
+                guard state.cachesPortraitFrame, state.effects, state.nativeFPS, !state.economy,
                       let frame = self.editingFrame, CACurrentMediaTime() - self.lastDraw >= 0.014,
                       !ProcessInfo.processInfo.isLowPowerModeEnabled,
                       ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return }
@@ -2252,7 +2360,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                 let target = CGPoint(x: sensor.midX, y: sensor.midY)
                 guard CGRect(x: 0, y: 0, width: 1, height: 1).contains(target) else { return }
                 sessionQueue.async {
-                    guard self.eyeFocusEnabled, !self.manualControlsEnabled, !self.captureInFlight,
+                    guard self.previewLock.withLock({ self.previewState.eyes }), self.eyeFocusEnabled, !self.manualControlsEnabled, !self.captureInFlight,
                           CACurrentMediaTime() > self.touchFocusUntil,
                           let device = self.videoInput?.device,
                           device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus),
@@ -2269,7 +2377,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         let message = hint
         DispatchQueue.main.async {
-            if self.portraitHint != message { self.portraitHint = message }
+            if self.tests.allows(.analysis), self.portraitHint != message { self.portraitHint = message }
         }
     }
 
