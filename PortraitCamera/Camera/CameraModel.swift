@@ -399,6 +399,7 @@ final class CameraModel: NSObject, ObservableObject {
         didSet { updatePreview { $0.economy = economical } }
     }
     var settingsVisible = false
+    var movieVisible = false
     @Published var lensStrength = 0.75 {
         didSet { updatePreview { $0.lensStrength = lensStrength } }
     }
@@ -458,7 +459,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var lastEye: CGPoint?
     private var touchFocusUntil: TimeInterval = 0
 
-    private let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
+    let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var videoInput: AVCaptureDeviceInput?
@@ -477,7 +478,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var guideOrientation: AVCaptureVideoOrientation = .portrait
     private var activeVideoOrientation: AVCaptureVideoOrientation = .portrait
     private var activeCameraPosition: AVCaptureDevice.Position = .back
-    private var mirrorFrontCamera = true
+    private(set) var mirrorFrontCamera = true
     private var orientationObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
@@ -526,7 +527,7 @@ final class CameraModel: NSObject, ObservableObject {
             observers.append(center.addObserver(forName: event, object: session, queue: nil) { [weak self] note in
                 let reset = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.code == AVError.Code.mediaServicesWereReset.rawValue
                 DispatchQueue.main.async {
-                    guard let self, self.wantsCamera, !self.settingsVisible else { return }
+                    guard let self, self.wantsCamera, !self.settingsVisible, !self.movieVisible else { return }
                     if event == AVCaptureSession.wasInterruptedNotification {
                         self.isRunning = false
                         self.statusMessage = "Camera interrupted"
@@ -563,7 +564,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     func start() {
-        guard !settingsVisible else { return }
+        guard !settingsVisible, !movieVisible else { return }
         wantsCamera = true
         if observers.isEmpty { observeSession() }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
@@ -1538,7 +1539,7 @@ final class CameraModel: NSObject, ObservableObject {
         return rendered
     }
 
-    private func gradedImage(_ source: CIImage, lens: CinematicLensEffect, strength: Double,
+    func gradedImage(_ source: CIImage, lens: CinematicLensEffect, strength: Double,
                              style: PhotoStyleAdjustment, lights: [SIMD4<Float>], orientation: Int32) -> CIImage {
         var image = lensLook(source, effect: lens, strength: strength)
         if lens == .anamorphic && !lights.isEmpty {

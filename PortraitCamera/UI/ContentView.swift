@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusAnimationID = UUID()
     @State private var showSettings = false
+    @State private var showMovie = false
     @State private var isMenuOpen = false
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
@@ -215,7 +216,7 @@ struct ContentView: View {
                 camera.comparing = false
                 loupe = false
                 focusPoint = nil
-            } else if !showSettings && !camera.isRunning {
+            } else if !showSettings && !showMovie && !camera.isRunning {
                 camera.start()
             }
         }
@@ -259,6 +260,12 @@ struct ContentView: View {
             cancelTimer()
             UIApplication.shared.isIdleTimerDisabled = false
             camera.stop()
+        }
+        .fullScreenCover(isPresented: $showMovie, onDismiss: {
+            camera.movieVisible = false
+            if scenePhase == .active { camera.start() }
+        }) {
+            MovieView(camera: camera)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(camera: camera, settings: settings)
@@ -1040,15 +1047,29 @@ struct ContentView: View {
 
     private var modePicker: some View {
         HStack(spacing: 0) {
+            Button {
+                cancelTimer()
+                dismissMenu()
+                camera.movieVisible = true
+                camera.stop()
+                showMovie = true
+            } label: {
+                Text("Video").font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity).frame(height: 44)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(CameraPressStyle())
+            .disabled(camera.saveQueueFull || !camera.isRunning)
             modeButton(.photo)
             modeButton(.portrait)
         }
         .padding(.horizontal, 4)
-        .frame(width: 194, height: 46)
+        .frame(maxWidth: 236, minHeight: 46, maxHeight: 46)
         .camProGlass(Capsule())
         .sensoryFeedback(.selection, trigger: displayedCaptureMode)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Capture mode")
+        .lineLimit(1).minimumScaleFactor(0.75)
     }
 
     private func modeButton(_ mode: CaptureMode) -> some View {
@@ -1623,7 +1644,7 @@ private struct CameraGlassGroup<Content: View>: View {
     }
 }
 
-private extension View {
+extension View {
     func cameraPanel() -> some View {
         let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
         return self.background(.black.opacity(0.62), in: shape)
