@@ -2,6 +2,7 @@ import AVFoundation
 import CoreImage
 import Photos
 import UIKit
+import Vision
 import Combine
 
 enum FilmDepth: String, CaseIterable {
@@ -78,7 +79,18 @@ private enum FilmError: LocalizedError {
 
 final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate,
                          AVCaptureAudioDataOutputSampleBufferDelegate {
-    enum Phase { case opening, ready, recording, saving, unavailable }
+    enum Phase { case opening, ready, starting, recording, saving, unavailable }
+    private enum Route { case cinematic, wide, silent }
+    private var route = Route.cinematic
+    private var generation = 0
+    private var lastFrameTime = 0.0
+    private var sourceSize = CGSize.zero
+    private var personDepth = false
+    private lazy var matte = MovieMatte(owner: queue)
+    @Published private(set) var portraitEffect = false
+    @Published private(set) var quality = "HD"
+    @Published private(set) var preparing = "Opening video…"
+    @Published private(set) var silentFallback = false
     @Published private(set) var phase: Phase = .opening
     @Published private(set) var seconds = 0
     @Published private(set) var message: String?
@@ -139,11 +151,13 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         display.videoGravity = .resizeAspect
     }
 
-    func start(front: Bool, depth: FilmDepth, audio: Bool, look: FilmLook, orientation: AVCaptureVideoOrientation) {
+    func start(front: Bool, depth: FilmDepth, audio: Bool, native: Bool, look: FilmLook, orientation: AVCaptureVideoOrientation) {
         phase = .opening
+        preparing = "Opening video…"
         message = nil
         queue.async {
             self.active = true
+            self.route = native && self.allowsDepth && depth != .off ? .cinematic : .wide
             self.front = front
             self.depth = depth
             self.wantsSound = audio
@@ -163,11 +177,18 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     private func close() {
+        generation += 1
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         output?.setSampleBufferDelegate(nil, queue: nil)
         mic?.setSampleBufferDelegate(nil, queue: nil)
-        session?.stopRunning()
+        if let session {
+            session.stopRunning()
+            session.beginConfiguration()
+            for item in session.outputs { session.removeOutput(item) }
+            for item in session.inputs { session.removeInput(item) }
+            session.commitConfiguration()
+        }
         session = nil
         input = nil
         output = nil
@@ -177,6 +198,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     private func resetFrames() {
+        matte.invalidate()
+        lastFrameTime = CACurrentMediaTime()
         pool = nil
         frameDescription = nil
         outputSize = .zero
@@ -187,65 +210,119 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         lowLight = false
     }
 
+    // Never repeat an unsupported format indefinitely. A failed native session
+    // gets a physical wide camera, then a camera-only session for audio conflicts.
+    private func recover(_ reason: String, audioConflict: Bool = false) {
+        guard active, session != nil else { return }
+        let hadTake = take != nil
+        let exhausted = route == .silent || (route == .wide && !wantsSound)
+        let next: Route = route == .cinematic && !audioConflict ? .wide : .silent
+        close()
+        route = next
+        if hadTake {
+            finish(note: "Recording interrupted. Clip saved.")
+            return
+        }
+        guard !saving else { return }
+        if exhausted {
+            DispatchQueue.main.async {
+                self.phase = .unavailable
+                self.message = reason
+            }
+            return
+        }
+        DispatchQueue.main.async {
+            self.phase = .opening
+            self.preparing = next == .wide ? "Switching to wide camera…" : "Trying without microphone…"
+        }
+        let ticket = generation
+        queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.generation == ticket else { return }
+            self.open()
+        }
+    }
+
+    private func monitor(_ capture: AVCaptureSession) {
+        for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: capture, queue: nil) {
+                [weak self, weak capture] note in
+                let code = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue
+                let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+                let audioBusy = code == AVCaptureSession.InterruptionReason.audioDeviceInUseByAnotherClient.rawValue
+                let detail = error.map { "\($0.localizedDescription) (\($0.code))" }
+                    ?? "Camera busy. Close other camera apps and retry. (\(code ?? 0))"
+                self?.queue.async { [weak self, weak capture] in
+                    guard let self, let capture, self.session === capture else { return }
+                    // Short audio-route interruptions can end before the queued callback.
+                    if error == nil && capture.isRunning && !capture.isInterrupted { return }
+                    self.recover(detail, audioConflict: audioBusy)
+                }
+            })
+        }
+        watchFrames(capture)
+    }
+
+    private func watchFrames(_ capture: AVCaptureSession) {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak capture] in
+            guard let self, let capture, self.session === capture, self.active else { return }
+            if CACurrentMediaTime() - self.lastFrameTime > (self.firstFrame ? 3.0 : 4.0) {
+                self.recover("No video frames received. Try again or switch cameras.")
+            } else {
+                self.watchFrames(capture)
+            }
+        }
+    }
+
     private func open() {
         guard active, take == nil, !saving else { return }
         close()
-        if wantsSound && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        let ticket = generation
+        if wantsSound && route != .silent && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
                 self?.queue.async { [weak self] in
-                    guard let self, self.session == nil else { return }
+                    guard let self, self.generation == ticket else { return }
                     self.open()
                 }
             }
             return
         }
+        let capture = AVCaptureSession()
+        session = capture
         do {
-            let capture = AVCaptureSession()
-            session = capture
             try configure(capture)
-            for name in [AVCaptureSession.wasInterruptedNotification, AVCaptureSession.runtimeErrorNotification] {
-                observers.append(NotificationCenter.default.addObserver(forName: name, object: capture, queue: nil) {
-                    [weak self, weak capture] _ in
-                    self?.queue.async { [weak self, weak capture] in
-                        guard let self, let capture, self.session === capture else { return }
-                        self.finish()
-                        self.close()
-                        DispatchQueue.main.async {
-                            self.phase = .unavailable
-                            self.message = "Video interrupted. Resume when ready."
-                        }
-                    }
-                })
-            }
+            monitor(capture)
             capture.startRunning()
-            guard capture.isRunning else { throw FilmError.camera }
+            if !capture.isRunning {
+                // Let AVFoundation's runtime notification supply its real error first.
+                queue.asyncAfter(deadline: .now() + 0.35) { [weak self, weak capture] in
+                    guard let self, let capture, self.session === capture, !capture.isRunning else { return }
+                    self.recover("Camera couldn’t start. Check camera access and retry.")
+                }
+                return
+            }
+            lastFrameTime = CACurrentMediaTime()
             let hasAudio = mic != nil
             let pending = pendingMovie() != nil
             var f: Float = 0
+            var native = false
             if #available(iOS 26.0, *), let input, input.isCinematicVideoCaptureEnabled {
+                native = true
                 f = input.simulatedAperture
             }
             let actual = f
+            let useMatte = !native && depth != .off && allowsDepth
+            personDepth = useMatte
+            let missingAudio = wantsSound && !hasAudio
             DispatchQueue.main.async {
+                self.portraitEffect = useMatte
                 self.aperture = actual
                 self.sound = hasAudio
+                self.silentFallback = missingAudio
                 self.retryAvailable = pending
                 self.dim = false
             }
-            queue.asyncAfter(deadline: .now() + 6) { [weak self, weak capture] in
-                guard let self, let capture, self.session === capture, !self.firstFrame else { return }
-                self.close()
-                DispatchQueue.main.async {
-                    self.phase = .unavailable
-                    self.message = FilmError.camera.localizedDescription
-                }
-            }
         } catch {
-            close()
-            DispatchQueue.main.async {
-                self.phase = .unavailable
-                self.message = error.localizedDescription
-            }
+            recover(error.localizedDescription)
         }
     }
 
@@ -253,7 +330,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         capture.beginConfiguration()
         defer { capture.commitConfiguration() }
         let position: AVCaptureDevice.Position = front ? .front : .back
-        let type: AVCaptureDevice.DeviceType = front ? .builtInTrueDepthCamera : .builtInDualWideCamera
+        let type: AVCaptureDevice.DeviceType = route == .cinematic
+            ? (front ? .builtInTrueDepthCamera : .builtInDualWideCamera) : .builtInWideAngleCamera
         guard let device = AVCaptureDevice.default(type, for: .video, position: position)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position)
         else { throw FilmError.camera }
@@ -261,28 +339,21 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         guard capture.canAddInput(source) else { throw FilmError.camera }
         capture.addInput(source)
         input = source
-        let formats = device.formats.filter { format in
-            let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            return size.width == 1920 && size.height == 1080 &&
-                format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= 30 && $0.maxFrameRate >= 30 }
+        if route == .cinematic {
+            guard #available(iOS 26.0, *), let format = device.formats.first(where: { format in
+                let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                guard size.width == 1920, size.height == 1080, format.isCinematicVideoCaptureSupported,
+                      let rate = format.videoFrameRateRangeForCinematicVideo else { return false }
+                return rate.minFrameRate <= 30 && rate.maxFrameRate >= 30
+            }) else { throw FilmError.camera }
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            device.unlockForConfiguration()
+        } else {
+            let preset: AVCaptureSession.Preset = capture.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .hd1280x720
+            guard capture.canSetSessionPreset(preset) else { throw FilmError.camera }
+            capture.sessionPreset = preset
         }
-        var selected = formats.first
-        var cinematic = false
-        if #available(iOS 26.0, *), depth != .off, allowsDepth,
-           let supported = formats.first(where: {
-               guard $0.isCinematicVideoCaptureSupported, let rate = $0.videoFrameRateRangeForCinematicVideo else { return false }
-               return rate.minFrameRate <= 30 && rate.maxFrameRate >= 30
-           }) {
-            selected = supported
-            cinematic = true
-        }
-        guard let selected else { throw FilmError.camera }
-        try device.lockForConfiguration()
-        device.activeFormat = selected
-        let step = CMTime(value: 1, timescale: 30)
-        device.activeVideoMinFrameDuration = step
-        device.activeVideoMaxFrameDuration = step
-        device.unlockForConfiguration()
 
         let video = AVCaptureVideoDataOutput()
         video.alwaysDiscardsLateVideoFrames = true
@@ -297,7 +368,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         output = video
         video.setSampleBufferDelegate(self, queue: queue)
-        if wantsSound, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+        if route != .silent, wantsSound, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
            let microphone = AVCaptureDevice.default(for: .audio),
            let audio = try? AVCaptureDeviceInput(device: microphone), capture.canAddInput(audio) {
             capture.addInput(audio)
@@ -308,7 +379,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 mic = samples
             } else { capture.removeInput(audio) }
         }
-        if #available(iOS 26.0, *), cinematic, source.isCinematicVideoCaptureSupported {
+        if route == .cinematic {
+            guard #available(iOS 26.0, *), source.isCinematicVideoCaptureSupported else { throw FilmError.camera }
             source.isCinematicVideoCaptureEnabled = true
             let format = device.activeFormat
             let lower = format.minSimulatedAperture, upper = format.maxSimulatedAperture
@@ -324,7 +396,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = front && camera.mirrorFrontCamera
         }
-        if connection.isVideoStabilizationSupported && device.activeFormat.isVideoStabilizationModeSupported(.standard) {
+        if route == .wide && connection.isVideoStabilizationSupported && device.activeFormat.isVideoStabilizationModeSupported(.standard) {
             connection.preferredVideoStabilizationMode = .standard
         }
     }
@@ -355,7 +427,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         queue.async {
             guard self.options.allows(.tapFocus), let device = self.input?.device,
                   let output = self.output, self.outputSize != .zero else { return }
-            let native = self.orientation == .portrait ? CGSize(width: 1080, height: 1920) : CGSize(width: 1920, height: 1080)
+            let native = self.sourceSize
             let x = (native.width - self.outputSize.width) / 2 + self.outputSize.width * point.x
             let y = (native.height - self.outputSize.height) / 2 + self.outputSize.height * point.y
             let sensor = output.metadataOutputRectConverted(fromOutputRect: CGRect(x: x, y: y, width: 1, height: 1))
@@ -390,10 +462,16 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func render(_ source: CVPixelBuffer, at time: CMTime) {
         let w = CVPixelBufferGetWidth(source), h = CVPixelBufferGetHeight(source)
         let vertical = orientation == .portrait
-        guard (h > w) == vertical, min(w,h) == 1080, max(w,h) == 1920 else { return }
-        let width = look.scope && vertical ? 804 : w
-        let height = look.scope && !vertical ? 804 : h
+        guard (h > w) == vertical, min(w,h) > 32 else { return }
+        sourceSize = CGSize(width: w, height: h)
+        let short = Int((Double(max(w,h)) / 2.39 / 2).rounded()) * 2
+        let width = look.scope && vertical ? min(short, w) : w
+        let height = look.scope && !vertical ? min(short, h) : h
         let size = CGSize(width: width, height: height)
+        if pool != nil && size != outputSize {
+            guard take == nil else { finish(note: "Frame size changed. Clip saved."); return }
+            resetFrames()
+        }
         if pool == nil {
             let attributes: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -419,9 +497,11 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if lens == .anamorphic && look.flares && allowsFlares && look.strength > 0 {
             points = lights(source, crop: crop, now: time.seconds)
         }
-        let result = camera.gradedImage(image, lens: lens, strength: look.strength,
+        let subject = personDepth ? matte.composite(image, depth: depth, now: CACurrentMediaTime()) : image
+        let result = camera.gradedImage(subject, lens: lens, strength: look.strength,
             style: look.style ? style : .neutral, lights: points, orientation: 1)
         context.render(result, to: buffer, bounds: image.extent, colorSpace: colour)
+        var displayed = false
         if renderer.isReadyForMoreMediaData {
             if frameDescription == nil {
                 CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer,
@@ -442,13 +522,17 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                             Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
                     }
                     renderer.enqueue(preview)
+                    displayed = true
                 }
             }
         }
+        guard displayed || take != nil else { return }
+        lastFrameTime = CACurrentMediaTime()
         if !firstFrame {
             firstFrame = true
             DispatchQueue.main.async {
                 self.dim = false
+                self.quality = max(w,h) >= 1920 ? "1080p" : "720p"
                 self.aspect = size.width / size.height
                 if self.phase == .opening { self.phase = .ready }
             }
@@ -478,7 +562,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             take.lastSecond = elapsed
             DispatchQueue.main.async {
                 self.seconds = elapsed
-                if self.phase == .opening { self.phase = .recording }
+                if self.phase == .starting { self.phase = .recording }
             }
         }
     }
@@ -513,7 +597,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func record() {
         guard phase == .ready else { return }
-        phase = .opening
+        phase = .starting
         seconds = 0
         message = nil
         queue.async {
@@ -608,5 +692,84 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.retryAvailable = pending
         }
         if restart { open() }
+    }
+}
+
+// The fallback separates people only. There is at most one Vision job in flight.
+// The camera queue owns the mask and drops it on crop, rotation, heat or timeout.
+private final class MovieMatte {
+    private let worker = DispatchQueue(label: "campro.video.people", qos: .userInitiated)
+    private let owner: DispatchQueue
+    private var token = 0
+    private var busy = false
+    private var lastRequest = -Double.infinity
+    private var lastResult = -Double.infinity
+    private var mask: CIImage?
+    private let request: VNGeneratePersonSegmentationRequest = {
+        let request = VNGeneratePersonSegmentationRequest()
+        request.qualityLevel = .fast
+        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        return request
+    }()
+
+    init(owner: DispatchQueue) { self.owner = owner }
+
+    func invalidate() {
+        token += 1
+        mask = nil
+        lastRequest = -.infinity
+    }
+
+    func composite(_ image: CIImage, depth: FilmDepth, now: Double) -> CIImage {
+        let bounds = image.extent
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious, thermal != .critical else { return image }
+        if !busy && now - lastRequest >= 0.095 {
+            busy = true
+            lastRequest = now
+            let generation = token
+            let scale = 448 / max(bounds.width, bounds.height)
+            let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            worker.async { [self] in
+                let next = autoreleasepool { segment(small) }
+                owner.async { [self] in
+                    busy = false
+                    guard generation == token else { return }
+                    mask = next
+                    lastResult = now
+                }
+            }
+        }
+        guard let mask, now - lastResult < 0.28 else { return image }
+        let full = mask.transformed(by: CGAffineTransform(scaleX: bounds.width / mask.extent.width,
+                                                         y: bounds.height / mask.extent.height))
+            .clampedToExtent().applyingGaussianBlur(sigma: 2.5).cropped(to: bounds)
+        let half = image.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
+        let amount: Double = depth == .shallow ? 7 : (depth == .natural ? 4.5 : 2.4)
+        let blurred = half.clampedToExtent().applyingGaussianBlur(sigma: amount).cropped(to: half.extent)
+            .transformed(by: CGAffineTransform(scaleX: 2, y: 2))
+        return image.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputMaskImageKey: full, kCIInputBackgroundImageKey: blurred
+        ]).cropped(to: bounds)
+    }
+
+    private func segment(_ small: CIImage) -> CIImage? {
+        let handler = VNImageRequestHandler(ciImage: small, orientation: .up, options: [:])
+        do { try handler.perform([request]) } catch { return nil }
+        guard let pixels = request.results?.first?.pixelBuffer,
+              CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        let row = CVPixelBufferGetBytesPerRow(pixels)
+        // Empty masks must never turn the whole frame into a blur.
+        var count = 0
+        for y in stride(from: 0, to: CVPixelBufferGetHeight(pixels), by: 4) {
+            for x in stride(from: 0, to: CVPixelBufferGetWidth(pixels), by: 4) where bytes[y * row + x] > 190 {
+                count += 1
+                if count >= 12 { return CIImage(cvPixelBuffer: pixels, options: [.colorSpace: NSNull()]) }
+            }
+        }
+        return nil
     }
 }

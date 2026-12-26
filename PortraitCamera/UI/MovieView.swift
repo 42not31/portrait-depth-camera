@@ -21,10 +21,13 @@ private struct MovieSurface: UIViewRepresentable {
     func updateUIView(_ view: Surface, context: Context) {}
 }
 
-struct MovieView: View {
+struct MovieView<PickerBar: View, Gallery: View>: View {
     @ObservedObject var camera: CameraModel
-    @StateObject private var movie: MovieCamera
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var movie: MovieCamera
+    let picker: PickerBar
+    let gallery: Gallery
+    @AppStorage("videoNativeDepth") private var useNative = true
+    @State private var silentAlert = false
     @Environment(\.scenePhase) private var scene
     @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -41,9 +44,11 @@ struct MovieView: View {
     @State private var authorizing = false
     @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    init(camera: CameraModel) {
+    init(camera: CameraModel, movie: MovieCamera, picker: PickerBar, gallery: Gallery) {
         self.camera = camera
-        _movie = StateObject(wrappedValue: MovieCamera(camera: camera))
+        self.movie = movie
+        self.picker = picker
+        self.gallery = gallery
         _front = State(initialValue: camera.isUsingFrontCamera)
         var selected = FilmLook()
         if camera.cinematicLensEffect != .off && camera.cinematicLensEffect != .swirl {
@@ -56,6 +61,9 @@ struct MovieView: View {
     }
 
     private var recording: Bool { movie.phase == .recording }
+    private var canLeave: Bool {
+        !authorizing && !recording && movie.phase != .saving && movie.phase != .starting
+    }
     private var ready: Bool { movie.phase == .ready }
     private var landscape: Bool { heightClass == .compact }
     private var orientation: AVCaptureVideoOrientation {
@@ -68,46 +76,62 @@ struct MovieView: View {
     private func open() {
         target = nil
         panel = false
-        movie.start(front: front, depth: depth, audio: audio, look: look, orientation: orientation)
+        movie.start(front: front, depth: depth, audio: audio, native: useNative, look: look, orientation: orientation)
     }
 
     var body: some View {
         GeometryReader { geo in
-            let side: CGFloat = landscape ? 94 : 0
+            let side: CGFloat = landscape ? 92 : 0
             let usable = max(1, geo.size.width - side)
-            let width = min(usable, geo.size.height * movie.aspect)
+            let available = max(1, geo.size.height - (landscape ? 0 : 62))
+            let width = min(usable, available * movie.aspect)
             let height = width / movie.aspect
-            ZStack {
+            ZStack(alignment: .topLeading) {
                 finder.frame(width: width, height: height)
-                    .position(x: usable / 2, y: geo.size.height / 2)
-                VStack(spacing: 8) {
-                    topBar
-                    status
+                    .position(x: usable / 2, y: available / 2)
+                VStack(spacing: 6) {
+                    CameraGlassGroup { topBar }
+                    if !panel { status }
                     Spacer(minLength: 0)
                     if panel && ready {
                         tools.transition(.opacity.combined(with: .move(edge: .bottom)))
                     }
-                    if !landscape { controls }
+                    if landscape {
+                        if !panel {
+                            picker.disabled(!canLeave).opacity(canLeave ? 1 : 0)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    } else { controls }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(width: usable)
-                .position(x: usable / 2, y: geo.size.height / 2)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .frame(width: usable, height: available)
                 if landscape {
-                    controls.frame(width: side)
-                        .position(x: geo.size.width - side / 2, y: geo.size.height / 2)
+                    VStack(spacing: 8) {
+                        gallery.disabled(!canLeave).opacity(canLeave ? 1 : 0)
+                        controls
+                        flip
+                    }
+                    .frame(width: 88).padding(.vertical, 12)
+                    .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 38, style: .continuous))
+                    .position(x: geo.size.width - side / 2, y: geo.size.height / 2)
+                } else {
+                    HStack {
+                        gallery.disabled(!canLeave)
+                        Spacer(minLength: 4)
+                        picker.disabled(!canLeave)
+                        Spacer(minLength: 4)
+                        flip
+                    }
+                    .padding(.horizontal, 20).frame(width: usable, height: 54)
+                    .opacity(canLeave ? 1 : 0)
+                    .offset(y: available + 8)
                 }
             }
             .animation(animation, value: panel)
         }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .foregroundStyle(.white)
-        .tint(.white)
-        .interactiveDismissDisabled()
+        .padding(.vertical, 4)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true; open() }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
             movie.stop()
             releaseBackgroundTime()
         }
@@ -179,12 +203,31 @@ struct MovieView: View {
         }
     }
 
+    private var flip: some View {
+        Button {
+            front.toggle()
+            open()
+        } label: {
+            Image(systemName: "camera.rotate").font(.system(size: 21))
+                .frame(width: 46, height: 46).camProGlass(Circle())
+        }
+        .disabled(!ready && movie.phase != .unavailable)
+        .opacity(canLeave ? 1 : 0)
+        .accessibilityLabel("Switch camera")
+    }
+
     private var topBar: some View {
         HStack(spacing: 8) {
-            if !recording {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.left").frame(width: 44, height: 44).camProGlass(Circle())
-                }.disabled(movie.phase == .saving || authorizing).accessibilityLabel("Back to still camera")
+            if canLeave {
+                Button {
+                    audio.toggle()
+                    open()
+                } label: {
+                    Image(systemName: movie.sound ? "mic.fill" : "mic.slash.fill")
+                        .frame(width: 44, height: 44).camProGlass(Circle())
+                }
+                .disabled(!ready && movie.phase != .unavailable)
+                .accessibilityLabel(audio ? "Mute microphone" : "Enable microphone")
             }
             Spacer(minLength: 0)
             HStack(spacing: 8) {
@@ -192,21 +235,18 @@ struct MovieView: View {
                     Circle().frame(width: 8, height: 8)
                     Text(String(format: "%02d:%02d", movie.seconds / 60, movie.seconds % 60))
                         .monospacedDigit()
-                } else {
-                    Text("VIDEO").tracking(1.2)
                 }
-                Text("HD  30").foregroundStyle(.secondary)
+                Text(movie.quality)
                 if movie.aperture > 0 { Text(String(format: "ƒ %.1f", movie.aperture)) }
-                if !movie.sound { Image(systemName: "mic.slash.fill").accessibilityLabel("Silent") }
+                else if movie.portraitEffect { Label("People", systemImage: "person.fill") }
+                if !canLeave && !movie.sound { Image(systemName: "mic.slash.fill") }
             }.font(.caption.bold()).padding(.horizontal, 14).frame(height: 38).camProGlass(Capsule())
             Spacer(minLength: 0)
-            if !recording {
-                Button {
-                    front.toggle()
-                    open()
-                } label: {
-                    Image(systemName: "camera.rotate").frame(width: 44, height: 44).camProGlass(Circle())
-                }.disabled(!ready && movie.phase != .unavailable).accessibilityLabel("Switch camera")
+            if canLeave {
+                Button { look.scope.toggle() } label: {
+                    Text(look.scope ? "2.39" : (landscape ? "16:9" : "9:16"))
+                        .font(.caption.bold()).frame(width: 54, height: 44).camProGlass(Capsule())
+                }.disabled(!ready).accessibilityLabel("Change video aspect ratio")
             }
         }
     }
@@ -227,27 +267,32 @@ struct MovieView: View {
 
     private var statusText: String? {
         if movie.phase == .saving { return "Saving movie…" }
-        if movie.phase == .opening { return "Preparing video…" }
+        if movie.phase == .opening { return movie.preparing }
+        if movie.phase == .starting { return "Starting recording…" }
         if let message = movie.message, message != "Saved to Photos" { return message }
         if movie.dim { return "More light needed for depth" }
-        if movie.aperture == 0 && depth != .off { return "Depth unavailable · Lens look only" }
+        if movie.silentFallback { return "Microphone unavailable · Silent video" }
         if !recording && camera.tests.active { return "Advanced overrides active" }
         return movie.message
     }
 
     private var controls: some View {
-        let layout = landscape ? AnyLayout(VStackLayout(spacing: 20)) : AnyLayout(HStackLayout(spacing: 12))
+        let layout = landscape ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
             Button { panel.toggle() } label: {
                 VStack(spacing: 3) {
                     Image(systemName: panel ? "chevron.down" : "camera.filters")
                     Text(look.lens == .off ? "Lens" : look.lens.rawValue)
                         .font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-                }.frame(width: 80, height: 56).camProGlass(Capsule())
+                }.frame(width: 74, height: 46).camProGlass(Capsule())
             }.disabled(!ready).opacity(recording ? 0 : 1)
+            if !landscape { Spacer(minLength: 0) }
             Button {
                 panel = false
-                if recording { movie.endTake() } else { requestRecording() }
+                if movie.phase == .unavailable { open() }
+                else if recording { movie.endTake() }
+                else if movie.silentFallback { silentAlert = true }
+                else { requestRecording() }
             } label: {
                 ZStack {
                     Circle().fill(.black.opacity(0.34))
@@ -255,13 +300,27 @@ struct MovieView: View {
                     if ready || recording {
                         RoundedRectangle(cornerRadius: recording ? 7 : 32, style: .continuous)
                             .fill(.white).frame(width: recording ? 29 : 62, height: recording ? 29 : 62)
+                    } else if movie.phase == .unavailable {
+                        Image(systemName: "arrow.clockwise").font(.title2)
                     } else { ProgressView().tint(.white) }
                 }
                 .frame(width: 76, height: 76).animation(animation, value: recording)
             }
-            .disabled((!ready && !recording) || authorizing)
-            .accessibilityLabel(recording ? "Stop recording" : "Record video")
+            .disabled((!ready && !recording && movie.phase != .unavailable) || authorizing)
+            .alert("Record without sound?", isPresented: $silentAlert) {
+                Button("Record silently") { requestRecording() }
+                Button("Cancel", role: .cancel) {}
+            }
+            .accessibilityLabel(movie.phase == .unavailable ? "Retry video" : (recording ? "Stop recording" : "Record video"))
+            if !landscape { Spacer(minLength: 0) }
             Menu {
+                Button {
+                    useNative.toggle()
+                    open()
+                } label: {
+                    Label("Prefer Apple Cinematic", systemImage: useNative ? "checkmark.circle.fill" : "circle")
+                }
+                Divider()
                 ForEach(FilmDepth.allCases, id: \.self) { choice in
                     Button {
                         depth = choice
@@ -274,8 +333,8 @@ struct MovieView: View {
             } label: {
                 VStack(spacing: 3) {
                     Image(systemName: "circle.dashed.inset.filled")
-                    Text(movie.aperture > 0 ? depth.rawValue : "Depth off").font(.caption2.bold())
-                }.frame(width: 80, height: 56).camProGlass(Capsule())
+                    Text(movie.aperture > 0 || movie.portraitEffect ? depth.rawValue : "Depth off").font(.caption2.bold())
+                }.frame(width: 74, height: 46).camProGlass(Capsule())
             }.disabled(!movie.allowsDepth || (!ready && movie.phase != .unavailable)).opacity(recording ? 0 : 1)
         }
     }
@@ -304,24 +363,19 @@ struct MovieView: View {
                 }
             }
             HStack {
-                Button(look.scope ? "2.39:1" : (landscape ? "16:9" : "9:16")) { look.scope.toggle() }
-                    .frame(minWidth: 56, minHeight: 44)
+                if movie.hasStyle || look.lens == .anamorphic { Text("Movie look").foregroundStyle(.secondary) }
                 Spacer()
                 if look.lens == .anamorphic && movie.allowsFlares {
                     Toggle("Flare", isOn: $look.flares)
                 }
                 if movie.hasStyle { Toggle("Style", isOn: $look.style) }
                 Spacer()
-                Button {
-                    audio.toggle()
-                    open()
-                } label: {
-                    Image(systemName: movie.sound ? "mic.fill" : "mic.slash.fill").frame(width: 44, height: 44)
-                }.accessibilityLabel(audio ? "Mute microphone" : "Enable microphone")
             }
             .toggleStyle(.button).font(.caption.bold())
             if audio && !movie.sound {
-                Text("Silent recording. Allow microphone access in Settings.").font(.caption)
+                Text("Microphone unavailable. Check access or switch off audio.").font(.caption)
+            } else if movie.portraitEffect {
+                Text("People only · Background blur follows visible people.").font(.caption).foregroundStyle(.secondary)
             } else if movie.aperture > 0 && camera.tests.allows(.tapFocus) {
                 Text("Tap to shift focus. Double-tap to track a subject.").font(.caption).foregroundStyle(.secondary)
             }

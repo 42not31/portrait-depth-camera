@@ -12,7 +12,8 @@ struct ContentView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusAnimationID = UUID()
     @State private var showSettings = false
-    @State private var showMovie = false
+    @State private var film: MovieCamera?
+    private var showMovie: Bool { film != nil }
     @State private var isMenuOpen = false
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
@@ -121,7 +122,7 @@ struct ContentView: View {
         landscape ? AnyLayout(HStackLayout(spacing: 4)) : AnyLayout(VStackLayout(spacing: 8))
     }
 
-    var body: some View {
+    private var stillCamera: some View {
         cameraLayout {
             if !wide && !landscape { topControls }
             previewSurface
@@ -171,6 +172,16 @@ struct ContentView: View {
                 .disabled(!camera.isRunning || camera.configuring || camera.isCapturing)
         }
         .padding(.vertical, 4)
+    }
+
+    var body: some View {
+        ZStack {
+            if let film {
+                MovieView(camera: camera, movie: film, picker: modePicker, gallery: latestPhotoButton)
+            } else {
+                stillCamera
+            }
+        }
         .onChange(of: displayOrientation, initial: true) { _, orientation in
             focusPoint = nil
             camera.orientPreview(orientation)
@@ -182,7 +193,7 @@ struct ContentView: View {
         .overlay {
             if camera.permissionDenied {
                 permissionCard
-            } else if (camera.isConfigured || camera.statusMessage == "Camera setup failed") && !camera.isRunning && !showSettings && scenePhase == .active {
+            } else if (camera.isConfigured || camera.statusMessage == "Camera setup failed") && !camera.isRunning && !showSettings && !showMovie && scenePhase == .active {
                 Button { camera.start() } label: {
                     Label("Resume camera", systemImage: "arrow.clockwise").padding()
                 }.camProGlass(Capsule())
@@ -193,7 +204,7 @@ struct ContentView: View {
         .sensoryFeedback(.selection, trigger: camera.photoAspectRatio)
         .onChange(of: camera.isRunning) { _, running in if !running { cancelTimer() } }
         .overlay(alignment: .top) {
-            if let message = camera.statusMessage, !camera.permissionDenied {
+            if let message = camera.statusMessage, !camera.permissionDenied, !showMovie {
                 Button { camera.statusMessage = nil } label: {
                     Text(message).font(.caption.weight(.medium)).padding(12).camProGlass(Capsule())
                 }.padding(.top, 58)
@@ -260,12 +271,6 @@ struct ContentView: View {
             cancelTimer()
             UIApplication.shared.isIdleTimerDisabled = false
             camera.stop()
-        }
-        .fullScreenCover(isPresented: $showMovie, onDismiss: {
-            camera.movieVisible = false
-            if scenePhase == .active { camera.start() }
-        }) {
-            MovieView(camera: camera)
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(camera: camera, settings: settings)
@@ -633,8 +638,8 @@ struct ContentView: View {
             .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
         }
         .buttonStyle(CameraPressStyle())
-        .disabled(camera.latestPhotoAssetIdentifier == nil)
-        .opacity(camera.latestPhotoAssetIdentifier == nil ? 0.55 : 1)
+        .disabled(camera.latestPhotoAssetIdentifier == nil && !showMovie)
+        .opacity(camera.latestPhotoAssetIdentifier == nil && !showMovie ? 0.55 : 1)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: camera.successfulCaptureID)
         .accessibilityLabel("Open Photos")
         .accessibilityHint("Touch and hold to review the saved shot.")
@@ -1047,19 +1052,15 @@ struct ContentView: View {
 
     private var modePicker: some View {
         HStack(spacing: 0) {
-            Button {
+            stripButton("Video", selected: showMovie) {
+                guard !showMovie, camera.isRunning, !camera.saveQueueFull else { return }
                 cancelTimer()
                 dismissMenu()
                 camera.movieVisible = true
                 camera.stop()
-                showMovie = true
-            } label: {
-                Text("Video").font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity).frame(height: 44)
-                    .contentShape(Capsule())
+                film = MovieCamera(camera: camera)
             }
-            .buttonStyle(CameraPressStyle())
-            .disabled(camera.saveQueueFull || !camera.isRunning)
+            .disabled(!showMovie && (camera.saveQueueFull || !camera.isRunning))
             modeButton(.photo)
             modeButton(.portrait)
         }
@@ -1073,13 +1074,26 @@ struct ContentView: View {
     }
 
     private func modeButton(_ mode: CaptureMode) -> some View {
-        let isSelected = displayedCaptureMode == mode
-        return Button {
-            guard mode != camera.captureMode else { return }
-            camera.setCaptureMode(mode)
+        stripButton(mode.title.capitalized, selected: !showMovie && displayedCaptureMode == mode) {
+            if let current = film {
+                // Both sessions use the same queue. Release movie hardware before
+                // the still camera can reclaim it, even during a startup retry.
+                current.stop()
+                film = nil
+                camera.movieVisible = false
+                UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
+                if mode != camera.captureMode { camera.setCaptureMode(mode) }
+                if scenePhase == .active { camera.start() }
+            } else if mode != camera.captureMode {
+                camera.setCaptureMode(mode)
+            }
             focusPoint = nil
             dismissMenu()
-        } label: {
+        }
+    }
+
+    private func stripButton(_ title: String, selected isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             ZStack {
                 if isSelected {
                     Capsule()
@@ -1087,7 +1101,7 @@ struct ContentView: View {
                         .frame(height: 38)
                         .matchedGeometryEffect(id: "selectedCaptureMode", in: modeSelectionNamespace)
                 }
-                Text(mode.title.capitalized)
+                Text(title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
                     .contentTransition(.interpolate)
@@ -1633,7 +1647,7 @@ private struct ActionGlyph: View {
     }
 }
 
-private struct CameraGlassGroup<Content: View>: View {
+struct CameraGlassGroup<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View {
         if #available(iOS 26, *) {
