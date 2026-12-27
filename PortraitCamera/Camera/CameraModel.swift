@@ -95,6 +95,28 @@ final class StyleSession: ObservableObject {
 
 enum FlareMode { case auto, tap, off }
 
+enum PortraitLight: String, CaseIterable {
+    case natural = "Natural", fill = "Soft fill", studio = "Studio", stage = "Low key"
+    // Lift the subject through the midtones while pinning black and white.
+    // The background can be shaped independently, even when blur is off.
+    func subject(_ source: CIImage) -> CIImage {
+        guard self != .natural else { return source }
+        let lift: CGFloat = self == .fill ? 0.083 : (self == .studio ? 0.054 : 0.025)
+        return source.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0.25, y: 0.25 + lift * 0.88),
+            "inputPoint2": CIVector(x: 0.5, y: 0.5 + lift),
+            "inputPoint3": CIVector(x: 0.75, y: 0.75 + lift * 0.38),
+            "inputPoint4": CIVector(x: 1, y: 1)
+        ])
+    }
+    func background(_ source: CIImage) -> CIImage {
+        guard self == .studio || self == .stage else { return source }
+        return source.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: self == .studio ? -0.45 : -1.35])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: self == .studio ? 0.91 : 0.64])
+    }
+}
+
 enum PortraitBlur: String, CaseIterable, Identifiable {
     case auto = "Auto", off = "Off", soft = "Soft", strong = "Strong"
     var id: Self { self }
@@ -277,6 +299,23 @@ final class CameraModel: NSObject, ObservableObject {
     @Published var permissionDenied = false
     @Published var statusMessage: String?
     @Published var portraitBlur: PortraitBlur = .auto
+    @Published var portraitLight: PortraitLight = .natural
+    @Published var keepOriginal = UserDefaults.standard.bool(forKey: "keepUneditedPhoto") {
+        didSet { UserDefaults.standard.set(keepOriginal, forKey: "keepUneditedPhoto") }
+    }
+    private var activeLight: PortraitLight = .natural
+    private var shotKeepOriginal = false
+    private var pendingOriginal: Data?
+    private var shotFocus = CGPoint(x: 0.5, y: 0.5)
+    private var beforeLive: (style: PhotoStyleAdjustment, preset: PhotoStylePreset?, ratio: PhotoAspectRatio, zoom: CGFloat)?
+    private func resumeStillLook() {
+        guard let saved = beforeLive else { return }
+        beforeLive = nil
+        styleAdjustment = saved.style
+        selectedPhotoStyle = saved.preset
+        photoAspectRatio = saved.ratio
+        setZoomFactor(saved.zoom)
+    }
     @Published var finderQuality: FinderQuality = .balanced {
         didSet { updatePreview { $0.quality = finderQuality } }
     }
@@ -332,6 +371,7 @@ final class CameraModel: NSObject, ObservableObject {
 
     private func selectPhotoPipeline(auto: Bool, live: Bool, effect: CinematicLensEffect) {
         guard !isCapturing, !configuring, captureMode == .photo else { return }
+        let previousZoom = photoLens == .wide ? zoomFactor : 1
         configuring = true
         sessionQueue.async {
             let previous = (self.autoPortraitInput, self.liveRequested, self.lensRecipe)
@@ -340,21 +380,23 @@ final class CameraModel: NSObject, ObservableObject {
             self.lensRecipe = effect
             do {
                 try self.replaceCameraInput(for: .photo, lens: .wide)
-                self.softwareZoomFactor = 1
                 let available = self.photoOutput.isLivePhotoCaptureEnabled
+                let zoom: CGFloat = live && available ? 1 : previousZoom
+                self.softwareZoomFactor = zoom
                 self.liveRequested = live && available
                 DispatchQueue.main.async {
                     self.photoLens = .wide
-                    self.zoomFactor = 1
+                    self.zoomFactor = zoom
                     self.autoPortrait = auto
                     self.livePhotosEnabled = live && available
                     self.cinematicLensEffect = effect
                     if live && available {
+                        self.beforeLive = (self.styleAdjustment, self.selectedPhotoStyle, self.photoAspectRatio, previousZoom)
                         self.photoAspectRatio = .fourThree
                         self.styles.cancelGeneration()
                         self.styleAdjustment = .neutral
                         self.selectedPhotoStyle = nil
-                    }
+                    } else { self.resumeStillLook() }
                     self.statusMessage = live && !available ? "Live Photo unavailable on this camera" : nil
                     self.configuring = false
                 }
@@ -458,6 +500,10 @@ final class CameraModel: NSObject, ObservableObject {
     private var lastPreview = -Double.infinity
     private var lastEye: CGPoint?
     private var touchFocusUntil: TimeInterval = 0
+    private var focusGeneration = 0
+    private var held = false
+    @Published private(set) var exposureHeld = false
+    @Published private(set) var focusHeld = false
 
     let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
     private let photoOutput = AVCapturePhotoOutput()
@@ -592,6 +638,7 @@ final class CameraModel: NSObject, ObservableObject {
         isRunning = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
+            self.releaseHold()
             guard self.session.isRunning else { return }
             self.session.stopRunning()
         }
@@ -626,6 +673,8 @@ final class CameraModel: NSObject, ObservableObject {
         let requestedFlashMode = photoFlashMode
         let wantsDepth = includeDepthData
         let requestedBlur = portraitBlur
+        let light = requestedMode == .portrait && wantsDepth ? portraitLight : .natural
+        let keep = keepOriginal
         let requestedStyle = options.adjusted(styleAdjustment)
         let reduceNoise = lowLight && options.allows(.denoise)
         let strength = lensStrength
@@ -648,6 +697,12 @@ final class CameraModel: NSObject, ObservableObject {
 
             self.captureInFlight = true
             self.pendingStill = nil
+            self.pendingOriginal = nil
+            self.shotKeepOriginal = keep && !self.liveRequested && !wantsRaw
+            self.activeLight = light
+            if let device = self.videoInput?.device, device.isFocusPointOfInterestSupported {
+                self.shotFocus = device.focusPointOfInterest
+            } else { self.shotFocus = CGPoint(x: 0.5, y: 0.5) }
             self.pendingRaw = nil
             self.requestedRaw = wantsRaw && requestedMode == .photo && !self.liveRequested
                 && !self.autoPortraitInput && self.lensRecipe == .off && self.activeCameraPosition == .back
@@ -771,10 +826,11 @@ final class CameraModel: NSObject, ObservableObject {
 
                 DispatchQueue.main.async {
                     self.captureMode = mode
+                    self.zoomFactor = self.softwareZoomFactor
                     if mode == .portrait {
                         self.livePhotosEnabled = false
+                        self.resumeStillLook()
                     }
-                    self.zoomFactor = self.softwareZoomFactor
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -856,6 +912,7 @@ final class CameraModel: NSObject, ObservableObject {
     func setManualControlsEnabled(_ enabled: Bool) {
         sessionQueue.async { [weak self] in
             guard let self, self.isSessionConfigured, let device = self.videoInput?.device else { return }
+            self.releaseHold()
             do {
                 try device.lockForConfiguration()
                 if enabled {
@@ -913,6 +970,7 @@ final class CameraModel: NSObject, ObservableObject {
         let rate = shutterRate
         sessionQueue.async { [weak self] in
             guard let self, let d = self.videoInput?.device, !self.captureInFlight else { return }
+            self.releaseHold()
             do {
                 try d.lockForConfiguration()
                 defer { d.unlockForConfiguration() }
@@ -1092,7 +1150,48 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    func focus(at devicePoint: CGPoint) {
+    // Hardware locks and delayed focus callbacks are serialized with camera changes.
+    private func releaseHold() {
+        focusGeneration += 1
+        guard held else { return }
+        if let d = videoInput?.device, (try? d.lockForConfiguration()) != nil {
+            if d.focusMode == .locked && d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+            if d.exposureMode == .locked && d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+            d.unlockForConfiguration()
+        }
+        held = false
+        lastEye = nil
+        DispatchQueue.main.async { self.exposureHeld = false; self.focusHeld = false }
+    }
+
+    func unlockMetering() { sessionQueue.async { self.releaseHold() } }
+
+    private func settleFocus(_ device: AVCaptureDevice, ticket: Int, tries: Int) {
+        sessionQueue.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self, ticket == self.focusGeneration, self.session.isRunning,
+                  self.videoInput?.device === device, !self.captureInFlight else { return }
+            if tries > 0 && (device.isAdjustingFocus || device.isAdjustingExposure) {
+                self.settleFocus(device, ticket: ticket, tries: tries - 1)
+                return
+            }
+            guard (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            let focus = device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.locked)
+                && device.isFocusModeSupported(.continuousAutoFocus)
+            let exposure = device.exposureMode != .custom && device.isExposureModeSupported(.locked)
+                && device.isExposureModeSupported(.continuousAutoExposure)
+            if focus { device.focusMode = .locked }
+            if exposure { device.exposureMode = .locked }
+            self.held = exposure || focus
+            DispatchQueue.main.async {
+                self.exposureHeld = exposure
+                self.focusHeld = focus
+                if !exposure && !focus { self.statusMessage = "Lock unavailable on this lens" }
+            }
+        }
+    }
+
+    func focus(at devicePoint: CGPoint, hold: Bool = false) {
         if manualControlsEnabled { return }
         let point = CGPoint(
             x: min(max(devicePoint.x, 0), 1),
@@ -1101,6 +1200,7 @@ final class CameraModel: NSObject, ObservableObject {
 
         sessionQueue.async { [weak self] in
             guard let self, let device = self.videoInput?.device else { return }
+            self.releaseHold()
             do {
                 try device.lockForConfiguration()
                 self.touchFocusUntil = CACurrentMediaTime() + 4
@@ -1108,11 +1208,12 @@ final class CameraModel: NSObject, ObservableObject {
                     device.focusPointOfInterest = point
                     device.focusMode = .continuousAutoFocus
                 }
-                if device.exposureMode != .custom && device.isExposurePointOfInterestSupported {
+                if device.exposureMode != .custom && device.isExposurePointOfInterestSupported && device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposurePointOfInterest = point
                     device.exposureMode = .continuousAutoExposure
                 }
                 device.unlockForConfiguration()
+                if hold { self.settleFocus(device, ticket: self.focusGeneration, tries: 6) }
             } catch {
                 DispatchQueue.main.async {
                     self.statusMessage = "Focus is temporarily unavailable"
@@ -1203,7 +1304,10 @@ final class CameraModel: NSObject, ObservableObject {
         }
         if wantsLive && !photoOutput.isLivePhotoCaptureSupported {
             liveRequested = false
-            DispatchQueue.main.async { self.livePhotosEnabled = false }
+            DispatchQueue.main.async {
+                self.livePhotosEnabled = false
+                self.resumeStillLook()
+            }
             configurePhotoOutput(for: mode, withinExistingSessionConfiguration: true)
             if !withinExistingSessionConfiguration { session.commitConfiguration() }
             return
@@ -1341,6 +1445,7 @@ final class CameraModel: NSObject, ObservableObject {
     }
 
     private func replaceCameraInput(for mode: CaptureMode, lens: PhotoLens? = nil) throws {
+        releaseHold()
         let camera = try makeCamera(for: mode, lens: lens)
         if videoInput?.device.uniqueID == camera.uniqueID {
             if mode == .portrait {
@@ -1385,7 +1490,7 @@ final class CameraModel: NSObject, ObservableObject {
         }
     }
 
-    private func saveToPhotos(data original: Data, motion: Data? = nil, liveFallback: Bool = false, queuedStill: Bool = false, warning: String? = nil, raw: Data? = nil) {
+    private func saveToPhotos(data original: Data, safety: Data? = nil, motion: Data? = nil, liveFallback: Bool = false, queuedStill: Bool = false, warning: String? = nil, raw: Data? = nil) {
 
         let data: Data
         let styleWarning: String?
@@ -1403,10 +1508,10 @@ final class CameraModel: NSObject, ObservableObject {
             data = original
             styleWarning = "Photo saved. Editable Styles unavailable."
         }
-        writeAsset(data, video: motion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill, raw: raw)
+        writeAsset(data, video: motion, styleWarning: warning ?? styleWarning, queuedStill: queuedStill, raw: raw, safety: safety)
     }
 
-    private func writeAsset(_ data: Data, video: Data?, styleWarning: String?, queuedStill: Bool = false, raw: Data? = nil) {
+    private func writeAsset(_ data: Data, video: Data?, styleWarning: String?, queuedStill: Bool = false, raw: Data? = nil, safety: Data? = nil) {
         let latestThumbnail = makeLatestThumbnail(from: data)
         let complete: (String?, String?) -> Void = { identifier, message in
             self.sessionQueue.async {
@@ -1431,6 +1536,9 @@ final class CameraModel: NSObject, ObservableObject {
             }
             var identifier: String?
             PHPhotoLibrary.shared().performChanges({
+                if let safety {
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: safety, options: nil)
+                }
                 let request = PHAssetCreationRequest.forAsset()
                 identifier = request.placeholderForCreatedAsset?.localIdentifier
                 request.addResource(with: .photo, data: data, options: nil)
@@ -1446,7 +1554,9 @@ final class CameraModel: NSObject, ObservableObject {
                     request.addResource(with: .pairedVideo, data: video, options: options)
                 }
             }) { success, error in
-                if !success, let raw {
+                if !success && safety != nil {
+                    self.writeAsset(data, video: nil, styleWarning: "Saved edit only. Original could not be saved.", queuedStill: queuedStill)
+                } else if !success, let raw {
                     self.writeAsset(raw, video: nil, styleWarning: "Pair rejected. Saved DNG only.", queuedStill: queuedStill)
                 } else if !success && video != nil {
                     self.writeAsset(data, video: nil, styleWarning: "Motion unavailable. Still saved.")
@@ -1508,7 +1618,7 @@ final class CameraModel: NSObject, ObservableObject {
         let effect = activeCinematicLensEffect
         let raw = CIImage(cgImage: image)
         var source = raw
-        if amount > 0 {
+        if amount > 0 || activeLight != .natural {
             let radius: CGFloat
             if effect == .off {
                 let side = min(raw.extent.width, raw.extent.height)
@@ -1520,7 +1630,7 @@ final class CameraModel: NSObject, ObservableObject {
             if let separated = separatedBackground(raw, photo: photo, radius: radius, crop: crop) {
                 source = separated
             } else {
-                captureWarning = "Depth unavailable. Saved without background blur."
+                captureWarning = "No usable depth. Saved without portrait effects."
             }
         }
         if denoise > 0 {
@@ -1661,9 +1771,32 @@ final class CameraModel: NSObject, ObservableObject {
         ]).cropped(to: bounds)
     }
 
+    // An empty matte must not turn the entire photograph into a blur. Check
+    // coverage in the saved crop, then fall back to measured depth if needed.
+    private func validMatte(_ buffer: CVPixelBuffer, crop: CGRect) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_OneComponent8 else { return true }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
+        let row = CVPixelBufferGetBytesPerRow(buffer)
+        var hits = 0
+        for j in 0..<48 {
+            let y = min(height-1, Int((crop.minY + crop.height * (CGFloat(j) + 0.5) / 48) * CGFloat(height)))
+            for i in 0..<48 {
+                let x = min(width-1, Int((crop.minX + crop.width * (CGFloat(i) + 0.5) / 48) * CGFloat(width)))
+                if base[y*row+x] > 160 {
+                    hits += 1
+                    if hits >= 12 { return true }
+                }
+            }
+        }
+        return false
+    }
+
     private func separatedBackground(_ input: CIImage, photo: AVCapturePhoto, radius: CGFloat, crop: CGRect) -> CIImage? {
         let mask: CIImage
-        if let matte = photo.portraitEffectsMatte {
+        if let matte = photo.portraitEffectsMatte, validMatte(matte.mattingImage, crop: crop) {
             mask = depthImage(matching: input, from: matte.mattingImage, crop: crop)
         } else if let depth = photo.depthData {
             let map = depth.converting(toDepthDataType: kCVPixelFormatType_DisparityFloat32).depthDataMap
@@ -1671,30 +1804,38 @@ final class CameraModel: NSObject, ObservableObject {
             var samples: [Float] = []
             let width = CVPixelBufferGetWidth(map), height = CVPixelBufferGetHeight(map)
             if let base = CVPixelBufferGetBaseAddress(map) {
-                let dx = max(1, Int(CGFloat(width) * crop.width / 6))
-                let dy = max(1, Int(CGFloat(height) * crop.height / 6))
-                for y in stride(from: height/2 - dy, to: height/2 + dy, by: 4) {
+                let point = crop.contains(shotFocus) ? shotFocus : CGPoint(x: 0.5, y: 0.5)
+                let dx = max(2, Int(CGFloat(width) * crop.width / 12))
+                let dy = max(2, Int(CGFloat(height) * crop.height / 12))
+                let cx = Int(CGFloat(width) * point.x), cy = Int(CGFloat(height) * point.y)
+                for y in stride(from: max(0, cy - dy), to: min(height, cy + dy), by: 2) {
                     let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(map)).assumingMemoryBound(to: Float.self)
-                    for x in stride(from: width/2 - dx, to: width/2 + dx, by: 4) where row[x].isFinite && row[x] > 0 {
+                    for x in stride(from: max(0, cx - dx), to: min(width, cx + dx), by: 2) where row[x].isFinite && row[x] > 0.0001 {
                         samples.append(row[x])
                     }
                 }
             }
             CVPixelBufferUnlockBaseAddress(map, .readOnly)
-            guard !samples.isEmpty else { return nil }
+            guard samples.count >= 4 else { return nil }
             samples.sort()
             let gain = 6 / CGFloat(samples[samples.count * 2 / 3])
             let channel = CIVector(x: gain, y: 0, z: 0, w: 0)
             mask = depthImage(matching: input, from: map, crop: crop).applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": channel, "inputGVector": channel, "inputBVector": channel,
                 "inputBiasVector": CIVector(x: -5, y: -5, z: -5, w: 0)
-            ]).applyingFilter("CIColorClamp").applyingGaussianBlur(sigma: 3)
+            ]).applyingFilter("CIColorClamp").clampedToExtent().applyingGaussianBlur(sigma: 3).cropped(to: input.extent)
         } else { return nil }
         // Grow foreground protection slightly before feathering the silhouette.
         let feather = max(0.65, min(2.2, radius * 0.075))
         let edge = mask.clampedToExtent()
             .applyingFilter("CIMorphologyMaximum", parameters: [kCIInputRadiusKey: feather])
             .applyingGaussianBlur(sigma: feather).cropped(to: input.extent)
+        let subject = activeLight.subject(input)
+        if radius < 0.1 {
+            return subject.applyingFilter("CIBlendWithMask", parameters: [
+                kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: activeLight.background(input)
+            ]).cropped(to: input.extent)
+        }
         let oval = activeCinematicLensEffect == .anamorphic
         let upright = shotVertical && input.extent.width > input.extent.height
         let squeeze = CGAffineTransform(scaleX: oval && upright ? 0.52 : 1, y: oval && !upright ? 0.52 : 1)
@@ -1715,8 +1856,8 @@ final class CameraModel: NSObject, ObservableObject {
             ]).cropped(to: bounds)
         }
         let background = defocus.transformed(by: transform.inverted())
-        let result = input.applyingFilter("CIBlendWithMask", parameters: [
-            kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: background
+        let result = subject.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputMaskImageKey: edge, kCIInputBackgroundImageKey: activeLight.background(background)
         ])
         return result.cropped(to: input.extent)
     }
@@ -1813,7 +1954,7 @@ final class CameraModel: NSObject, ObservableObject {
         let cinema = activeCinematicLensEffect != .off
         let blur = portrait ? activeBlur.amount(zoom: factor, cinema: cinema) : (cinema && shotDepthEnabled ? CGFloat(1) : 0)
         let amount: CGFloat = shotTests.allows(.depthBlur) ? blur : 0
-        guard amount > 0 || denoise > 0 || factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
+        guard amount > 0 || activeLight != .natural || denoise > 0 || factor > 1.01 || aspectRatio != .fourThree || !activeCaptureStyle.isNeutral || activeCinematicLensEffect != .off else {
             return photo.fileDataRepresentation()
         }
         guard let primaryImage = photo.cgImageRepresentation() else {
@@ -1854,7 +1995,7 @@ final class CameraModel: NSObject, ObservableObject {
             return photo.fileDataRepresentation()
         }
         let styledImage: CGImage
-        if amount == 0 && !cinema && activeCaptureStyle.isNeutral && denoise == 0 {
+        if amount == 0 && activeLight == .natural && !cinema && activeCaptureStyle.isNeutral && denoise == 0 {
             styledImage = croppedImage
         } else {
             styledImage = finishPhoto(croppedImage, photo: photo, crop: normalizedCrop, amount: amount, denoise: denoise)
@@ -1910,11 +2051,15 @@ final class CameraModel: NSObject, ObservableObject {
             captureWarning = "Saved original without crop or effects"
             return photo.fileDataRepresentation()
         }
+        if shotKeepOriginal {
+            pendingOriginal = photo.fileDataRepresentation()
+            if pendingOriginal == nil { captureWarning = "Saved edit only. Original unavailable." }
+        }
         return croppedData
     }
 
     private func depthImage(matching image: CIImage, from pixelBuffer: CVPixelBuffer, crop: CGRect) -> CIImage {
-        let source = CIImage(cvPixelBuffer: pixelBuffer)
+        let source = CIImage(cvPixelBuffer: pixelBuffer, options: [.colorSpace: NSNull()])
         guard source.extent.width > 0, source.extent.height > 0 else { return source }
         let width = image.extent.width / crop.width
         let height = image.extent.height / crop.height
@@ -2222,12 +2367,14 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             return
         }
         pendingStill = nil
+        let safety = pendingOriginal
+        pendingOriginal = nil
         let addStyles = shotTests.allows(.editable)
         let warning = requestedRaw && raw == nil ? "DNG unavailable. Saved processed photo." : captureWarning
         sessionQueue.async {
             self.savesInProgress += 1
             self.captureInFlight = false
-            let full = raw != nil || self.savesInProgress >= 2
+            let full = raw != nil || safety != nil || self.savesInProgress >= 2
             DispatchQueue.main.async {
                 self.saveQueueFull = full
                 self.isCapturing = false
@@ -2235,9 +2382,9 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
             self.saveQueue.async {
                 autoreleasepool {
                     if addStyles {
-                        self.saveToPhotos(data: original, queuedStill: true, warning: warning, raw: raw)
+                        self.saveToPhotos(data: original, safety: safety, queuedStill: true, warning: warning, raw: raw)
                     } else {
-                        self.writeAsset(original, video: nil, styleWarning: warning, queuedStill: true, raw: raw)
+                        self.writeAsset(original, video: nil, styleWarning: warning, queuedStill: true, raw: raw, safety: safety)
                     }
                 }
             }
@@ -2362,7 +2509,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
                 guard CGRect(x: 0, y: 0, width: 1, height: 1).contains(target) else { return }
                 sessionQueue.async {
                     guard self.previewLock.withLock({ self.previewState.eyes }), self.eyeFocusEnabled, !self.manualControlsEnabled, !self.captureInFlight,
-                          CACurrentMediaTime() > self.touchFocusUntil,
+                          !self.held, CACurrentMediaTime() > self.touchFocusUntil,
                           let device = self.videoInput?.device,
                           device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus),
                           (try? device.lockForConfiguration()) != nil else { return }

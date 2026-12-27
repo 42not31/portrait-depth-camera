@@ -6,7 +6,7 @@ struct SettingsView: View {
     @ObservedObject var settings: CamProSettings
     @AppStorage("economicalPreview") private var economical = false
     @AppStorage("finderQuality") private var quality: FinderQuality = .balanced
-    @AppStorage("cameraMinimal") private var minimal = false
+    @AppStorage("cameraMinimal") private var minimal = true
     @Environment(\.dismiss) private var dismiss
 
     private var version: String {
@@ -48,6 +48,7 @@ struct SettingsView: View {
                 }
                 Section {
                     option("Mirror selfies", "arrow.left.and.right.righttriangle.left.righttriangle.right", $settings.mirrorFrontCamera)
+                    option("Keep unedited original", "photo.on.rectangle", $camera.keepOriginal)
                     option("Reduce low-light noise", "moon.stars", $camera.lowLight)
                     option("Prioritize photo quality", "camera.aperture", $camera.preferQuality)
                     option("Editable Live Photo styles", "livephoto", $camera.styleLiveMotion)
@@ -58,7 +59,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Capture")
                 } footer: {
-                    Text("Live Photos use 1× at 4:3 and reset the current look. Editable styles take longer to save.")
+                    Text("Keep unedited original saves a second, full-frame photo when CamPro processes a still. RAW and Live Photos are excluded. Live uses 1× at 4:3 and restores your style and crop when turned off.")
                 }
                 Section {
                     option("Apple metadata", "info.circle", $settings.includeApplePhotoMetadata)
@@ -85,6 +86,17 @@ struct SettingsView: View {
                     }
                 } footer: {
                     Text("Test individual effects, camera aids and export options.")
+                }
+                Section("Shooting tips") {
+                    DisclosureGroup("Photo & Portrait") {
+                        Text("Press and hold to lock focus and exposure where supported. Tap again to release. In Portrait, use the aperture icon to set lighting and blur on capture.")
+                        Text("For an unblurred portrait that retains available depth, choose Natural light and turn blur off.")
+                    }
+                    DisclosureGroup("Video") {
+                        Text("Tap the frame and speed control to choose a crop and frame rate. The finder and recording use the same pixels.")
+                        Text("Cinematic uses system depth when available. People uses subject separation for people only. Both effects are rendered into the saved clip.")
+                        Text("Choose focus marks from the Video options menu, then tap two positions. Switch between A and B during a take. Tap the play button to review or share before leaving Video.")
+                    }
                 }
                 Section("About") {
                     LabeledContent("CamPro", value: version)

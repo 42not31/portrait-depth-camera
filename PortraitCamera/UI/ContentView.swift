@@ -17,7 +17,7 @@ struct ContentView: View {
     @State private var isMenuOpen = false
     @State private var activeMenuItem: CameraMenuItem?
     @State private var showCaptureFeedback = false
-    @AppStorage("cameraMinimal") private var minimal = false
+    @AppStorage("cameraMinimal") private var minimal = true
     @Environment(\.verticalSizeClass) private var heightClass
     private var landscape: Bool { heightClass == .compact }
     private var insetControls: Bool { wide && !landscape }
@@ -295,6 +295,7 @@ struct ContentView: View {
                     isMirrored: camera.isUsingFrontCamera && settings.mirrorFrontCamera,
                     onTap: { viewPoint, devicePoint in
                         guard crop.contains(viewPoint) else { return }
+                        if camera.focusHeld || camera.exposureHeld { camera.unlockMetering() }
                         if camera.cinematicLensEffect == .anamorphic, camera.flareMode == .tap,
                            camera.tests.allows(.lens), camera.tests.allows(.streaks) {
                             camera.flarePoint = CGPoint(x: (viewPoint.x - crop.minX) / crop.width,
@@ -303,6 +304,13 @@ struct ContentView: View {
                         }
                         guard camera.tests.allows(.tapFocus), !camera.manualControlsEnabled else { return }
                         camera.focus(at: devicePoint)
+                        focusPoint = viewPoint
+                        focusAnimationID = UUID()
+                    },
+                    onHold: { viewPoint, devicePoint in
+                        guard crop.contains(viewPoint), !editing, !panelOpen, !camera.isCapturing,
+                              camera.tests.allows(.tapFocus), !camera.manualControlsEnabled, !camera.customExposure else { return }
+                        camera.focus(at: devicePoint, hold: true)
                         focusPoint = viewPoint
                         focusAnimationID = UUID()
                     },
@@ -347,8 +355,9 @@ struct ContentView: View {
                     VStack {
                         if camera.configuring {
                             ProgressView().padding(10).camProGlass(Circle())
-                        } else if !editing && (camera.tests.active || pipelineBadge != nil) {
+                        } else if !editing && !testBadge.isEmpty {
                             Text(testBadge).font(.caption2.bold()).foregroundStyle(accent)
+                                .lineLimit(1).minimumScaleFactor(0.7)
                                 .padding(10).camProGlass(Capsule())
                         }
                         if !editing && camera.tests.allows(.analysis) && camera.portraitWarningsEnabled, let hint = camera.portraitHint {
@@ -407,7 +416,7 @@ struct ContentView: View {
                             ActionGlyph(symbol: flashSymbol, selected: camera.photoFlashMode == .on)
                         }.accessibilityLabel("Flash " + camera.photoFlashMode.title)
                     }
-                    if !minimal && !camera.livePhotosEnabled {
+                    if !camera.livePhotosEnabled {
                         Menu {
                             ForEach(PhotoAspectRatio.allCases) { ratio in
                                 Button {
@@ -424,6 +433,7 @@ struct ContentView: View {
                                 .frame(minWidth: 54, minHeight: 44)
                         }.accessibilityLabel("Aspect ratio").accessibilityValue(ratioTitle(camera.photoAspectRatio))
                     }
+                    if camera.captureMode == .portrait { portraitTools }
                     if camera.rawAvailable && !minimal && !camera.livePhotosEnabled {
                         Button { camera.rawEnabled.toggle() } label: {
                             Text("RAW").font(.caption.bold())
@@ -483,9 +493,43 @@ struct ContentView: View {
         }
     }
 
+    private var portraitTools: some View {
+        let enabled = camera.includeDepthData && camera.depthCaptureAvailable
+        return Menu {
+            if enabled {
+                Section("Lighting on capture") {
+                    Picker("Light", selection: $camera.portraitLight) {
+                        ForEach(PortraitLight.allCases, id: \.self) { light in
+                            Text(light.rawValue).tag(light)
+                        }
+                    }.pickerStyle(.inline)
+                }
+                Section("Background on capture") {
+                    Picker("Blur", selection: $camera.portraitBlur) {
+                        ForEach(PortraitBlur.allCases) { blur in
+                            Text(blur.rawValue).tag(blur)
+                        }
+                    }.pickerStyle(.inline).disabled(!camera.tests.allows(.depthBlur))
+                }
+            } else {
+                Text(camera.includeDepthData ? "Depth unavailable on this camera" : "Enable depth data in Settings")
+                Button("Settings") { showSettings = true }
+            }
+        } label: {
+            ActionGlyph(symbol: enabled ? "camera.aperture" : "exclamationmark.circle",
+                        selected: enabled && (camera.portraitLight != .natural || camera.portraitBlur != .auto))
+        }
+        .accessibilityLabel("Portrait lighting and background blur")
+        .accessibilityValue(camera.portraitLight.rawValue + ", " + camera.portraitBlur.rawValue)
+    }
+
     private var testBadge: String {
         let test = camera.tests.active ? "TEST · \(camera.tests.disabled.count) OFF" : nil
-        return [test, pipelineBadge].compactMap { $0 }.joined(separator: "   ")
+        let lock = camera.exposureHeld || camera.focusHeld
+            ? (camera.exposureHeld && camera.focusHeld ? "AE/AF LOCK" : (camera.focusHeld ? "AF LOCK" : "AE LOCK")) : nil
+        let light = camera.captureMode == .portrait && camera.portraitLight != .natural
+            && camera.includeDepthData && camera.depthCaptureAvailable ? camera.portraitLight.rawValue.uppercased() : nil
+        return [test, lock, light, pipelineBadge].compactMap { $0 }.joined(separator: "  ·  ")
     }
 
     private var pipelineBadge: String? {
@@ -514,6 +558,9 @@ struct ContentView: View {
                 Toggle("RAW + Photo (DNG)", isOn: $camera.rawEnabled).disabled(!camera.rawAvailable)
                 Toggle("Automatic portraits", isOn: Binding(get: { camera.autoPortrait }, set: camera.setAutoPortrait))
                 Toggle("Live Photo", isOn: Binding(get: { camera.livePhotosEnabled }, set: camera.setLive))
+            }
+            if camera.focusHeld || camera.exposureHeld {
+                Button("Unlock focus and exposure", systemImage: "lock.open") { camera.unlockMetering() }
             }
             Menu("Timer & interval", systemImage: "timer") {
                 Picker("Self-timer", selection: $timerSeconds) {
@@ -551,6 +598,8 @@ struct ContentView: View {
                 }
                 Toggle("Low power preview", isOn: $economical)
             }
+            Toggle("Keep unedited original", isOn: $camera.keepOriginal)
+                .disabled(camera.livePhotosEnabled || camera.rawEnabled)
             Button("Settings") { showSettings = true }
         } label: {
             ActionGlyph(symbol: "ellipsis")
@@ -858,14 +907,6 @@ struct ContentView: View {
             CameraDial(value: Binding(get: { Double(camera.zoomFactor) },
                                       set: { camera.setZoomFactor(CGFloat($0)) }),
                        limits: Double(minZoom)...Double(maxZoom), label: "Zoom", start: "minus", end: "plus")
-            if camera.captureMode == .portrait {
-                let available = camera.depthCaptureAvailable && camera.includeDepthData
-                Picker("Saved background blur", selection: $camera.portraitBlur) {
-                    ForEach(PortraitBlur.allCases) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).disabled(!available)
-                Text(available ? camera.portraitBlur.help : "Enable depth data on a supported camera for background blur.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
             if isUltraWide {
                 Text("Manual crop for the rear Ultra Wide lens")
                     .font(.system(size: 11, weight: .medium))

@@ -17,10 +17,67 @@ enum FilmDepth: String, CaseIterable {
     }
 }
 
+// Match the crop used for the finder, focus conversion, highlight scan and movie.
+// Keep both dimensions even for H.264 and never upscale the camera image.
+enum FilmFrame: String, CaseIterable {
+    case full = "16:9", large = "1.43", wide = "1.90", scope = "2.39"
+    var title: String {
+        switch self {
+        case .full: return "Full frame"
+        case .large: return "Large format"
+        case .wide: return "Wide"
+        case .scope: return "Scope"
+        }
+    }
+    var ratio: Double {
+        switch self {
+        case .full: return 16.0 / 9
+        case .large: return 1.43
+        case .wide: return 1.90
+        case .scope: return 2.39
+        }
+    }
+    func pixels(_ w: Int, _ h: Int) -> (Int, Int) {
+        let longer = max(w,h) / 2 * 2, shorter = min(w,h) / 2 * 2
+        let a = min(longer, Int((Double(shorter) * ratio / 2).rounded()) * 2)
+        let b = min(shorter, Int((Double(longer) / ratio / 2).rounded()) * 2)
+        return w > h ? (a,b) : (b,a)
+    }
+}
+
+// Original display-referred print curves. No random grain or time-varying LUTs.
+enum FilmPrint: String, CaseIterable {
+    case clean = "Clean", daylight = "Daylight", tungsten = "Tungsten", silver = "Silver"
+    func render(_ input: CIImage) -> CIImage {
+        guard self != .clean else { return input }
+        let points: [CGFloat]
+        let saturation: Double
+        switch self {
+        case .daylight: points = [0.022, 0.263, 0.536, 0.783, 0.976]; saturation = 0.93
+        case .tungsten: points = [0.032, 0.233, 0.495, 0.769, 0.957]; saturation = 0.86
+        case .silver: points = [0.013, 0.203, 0.516, 0.818, 0.989]; saturation = 0
+        case .clean: return input
+        }
+        let curve = input.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": CIVector(x: 0, y: points[0]), "inputPoint1": CIVector(x: 0.25, y: points[1]),
+            "inputPoint2": CIVector(x: 0.5, y: points[2]), "inputPoint3": CIVector(x: 0.75, y: points[3]),
+            "inputPoint4": CIVector(x: 1, y: points[4])
+        ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: saturation])
+        guard self != .silver else { return curve }
+        let warm = self == .daylight
+        return curve.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: warm ? 1.035 : 1.018, y: 0, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: warm ? 0.96 : 0.942, w: 0),
+            "inputBiasVector": CIVector(x: warm ? 0.002 : 0, y: warm ? 0 : 0.004, z: warm ? 0 : 0.014, w: 0)
+        ])
+    }
+}
+
 struct FilmLook: Equatable {
     var lens: CinematicLensEffect = .classic
     var strength = 0.75
-    var scope = false
+    var frame: FilmFrame = .full
+    var print: FilmPrint = .clean
     var style = false
     var flares = true
 }
@@ -36,16 +93,17 @@ private final class FilmTake {
     var first: CMTime?
     var last: CMTime?
     var lastSecond = -1
+    var lastWrite = CACurrentMediaTime()
 
-    init(directory: URL, width: Int, height: Int, sound: Bool) throws {
+    init(directory: URL, width: Int, height: Int, fps: Int, sound: Bool) throws {
         url = directory.appendingPathComponent(UUID().uuidString + ".mov")
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 18_000_000, AVVideoExpectedSourceFrameRateKey: 30,
-                AVVideoMaxKeyFrameIntervalKey: 30, AVVideoAllowFrameReorderingKey: false
+                AVVideoAverageBitRateKey: 18_000_000, AVVideoExpectedSourceFrameRateKey: fps,
+                AVVideoMaxKeyFrameIntervalKey: fps, AVVideoAllowFrameReorderingKey: false
             ]
         ])
         video.expectsMediaDataInRealTime = true
@@ -87,6 +145,18 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private var sourceSize = CGSize.zero
     private var personDepth = false
     private lazy var matte = MovieMatte(owner: queue)
+    @Published private(set) var rates = [Int]()
+    @Published private(set) var fps = 30
+    @Published private(set) var canSetFocus = false
+    @Published private(set) var canLockBalance = false
+    @Published private(set) var balanceLocked = false
+    @Published private(set) var biasRange: ClosedRange<Double> = 0...0
+    @Published private(set) var lastClip: URL?
+    private var requestedRate = 30
+    private var captureRate = 30
+    private var restoreBias: Float?
+    private var lockedBalance = false
+    private var restoreBalance: AVCaptureDevice.WhiteBalanceMode?
     @Published private(set) var portraitEffect = false
     @Published private(set) var quality = "HD"
     @Published private(set) var preparing = "Opening video…"
@@ -108,6 +178,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     var allowsLens: Bool { options.allows(.lens) }
     var allowsDepth: Bool { options.allows(.depthBlur) }
     var allowsFlares: Bool { options.allows(.streaks) }
+
+    deinit {
+        if let lastClip { try? FileManager.default.removeItem(at: lastClip) }
+    }
 
     // The same serial queue stops the still session before claiming its cameras,
     // then serializes movie configuration, focus, frame delivery and writer state.
@@ -151,9 +225,14 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         display.videoGravity = .resizeAspect
     }
 
-    func start(front: Bool, depth: FilmDepth, audio: Bool, native: Bool, look: FilmLook, orientation: AVCaptureVideoOrientation) {
+    func start(front: Bool, depth: FilmDepth, audio: Bool, native: Bool, look: FilmLook, fps: Int, orientation: AVCaptureVideoOrientation) {
         phase = .opening
         preparing = "Opening video…"
+        balanceLocked = false
+        portraitEffect = false
+        aperture = 0
+        silentFallback = false
+        dim = false
         message = nil
         queue.async {
             self.active = true
@@ -161,6 +240,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.front = front
             self.depth = depth
             self.wantsSound = audio
+            self.requestedRate = fps
             self.look = look
             self.pendingOrientation = orientation
             self.orientation = orientation
@@ -184,6 +264,19 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         mic?.setSampleBufferDelegate(nil, queue: nil)
         if let session {
             session.stopRunning()
+            // Do not carry a video white balance lock or EV offset back to stills.
+            if let d = input?.device, (try? d.lockForConfiguration()) != nil {
+                if let mode = restoreBalance, lockedBalance, d.isWhiteBalanceModeSupported(mode) {
+                    d.whiteBalanceMode = mode
+                }
+                if let bias = restoreBias, d.minExposureTargetBias < d.maxExposureTargetBias {
+                    d.setExposureTargetBias(min(d.maxExposureTargetBias, max(d.minExposureTargetBias, bias)), completionHandler: nil)
+                }
+                d.unlockForConfiguration()
+            }
+            restoreBalance = nil
+            restoreBias = nil
+            lockedBalance = false
             session.beginConfiguration()
             for item in session.outputs { session.removeOutput(item) }
             for item in session.inputs { session.removeInput(item) }
@@ -265,6 +358,9 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func watchFrames(_ capture: AVCaptureSession) {
         queue.asyncAfter(deadline: .now() + 1) { [weak self, weak capture] in
             guard let self, let capture, self.session === capture, self.active else { return }
+            if let take = self.take, take.first != nil, CACurrentMediaTime() - take.lastWrite > 3 {
+                self.finish(note: "Encoder stalled. Saved the playable part.")
+            }
             if CACurrentMediaTime() - self.lastFrameTime > (self.firstFrame ? 3.0 : 4.0) {
                 self.recover("No video frames received. Try again or switch cameras.")
             } else {
@@ -290,6 +386,18 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         session = capture
         do {
             try configure(capture)
+            guard let source = input else { throw FilmError.camera }
+            let device = source.device
+            let supported = Self.supportedRates(source)
+            applyRate(requestedRate, to: source, supported: supported)
+            let actualRate = captureRate
+            let balance = device.isWhiteBalanceModeSupported(.locked) && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance)
+            let focus = device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)
+            let minBias = min(0, max(-2, Double(device.minExposureTargetBias)))
+            let maxBias = max(0, min(2, Double(device.maxExposureTargetBias)))
+            restoreBias = device.exposureTargetBias
+            restoreBalance = device.whiteBalanceMode
+            if maxBias > minBias { applyBias(0) }
             monitor(capture)
             capture.startRunning()
             if !capture.isRunning {
@@ -314,6 +422,12 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             personDepth = useMatte
             let missingAudio = wantsSound && !hasAudio
             DispatchQueue.main.async {
+                self.rates = supported
+                self.fps = actualRate
+                self.canLockBalance = balance
+                self.balanceLocked = false
+                self.canSetFocus = (actual > 0 || focus) && self.options.allows(.tapFocus)
+                self.biasRange = minBias...maxBias
                 self.portraitEffect = useMatte
                 self.aperture = actual
                 self.sound = hasAudio
@@ -401,6 +515,87 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    private static func supportedRates(_ source: AVCaptureDeviceInput) -> [Int] {
+        let format = source.device.activeFormat
+        if #available(iOS 18.0, *), source.device.isAutoVideoFrameRateEnabled { return [] }
+        return [24, 25, 30].filter { value in
+            let duration = CMTime(value: 1, timescale: CMTimeScale(value))
+            func matches(_ range: AVFrameRateRange) -> Bool {
+                range.minFrameDuration <= duration && duration <= range.maxFrameDuration
+            }
+            guard format.videoSupportedFrameRateRanges.contains(where: matches) else { return false }
+            if #available(iOS 26.0, *), source.isCinematicVideoCaptureEnabled {
+                return format.videoFrameRateRangeForCinematicVideo.map(matches) == true
+            }
+            return true
+        }
+    }
+
+    private func applyRate(_ requested: Int, to source: AVCaptureDeviceInput, supported: [Int]) {
+        let device = source.device
+        let rate = supported.contains(requested) ? requested : (supported.contains(30) ? 30 : supported.last)
+        if let rate, (try? device.lockForConfiguration()) != nil {
+            let step = CMTime(value: 1, timescale: CMTimeScale(rate))
+            // Widen the old range first. Never create an inverted duration interval.
+            if device.activeVideoMaxFrameDuration < step { device.activeVideoMaxFrameDuration = step }
+            device.activeVideoMinFrameDuration = step
+            device.activeVideoMaxFrameDuration = step
+            device.unlockForConfiguration()
+        }
+        let seconds = device.activeVideoMinFrameDuration.seconds
+        captureRate = seconds.isFinite && seconds > 0 ? Int((1 / seconds).rounded()) : 30
+    }
+
+    func setRate(_ value: Int) {
+        queue.async {
+            guard self.take == nil, let input = self.input else { return }
+            let choices = Self.supportedRates(input)
+            guard choices.contains(value) else { return }
+            self.requestedRate = value
+            self.applyRate(value, to: input, supported: choices)
+            let rate = self.captureRate
+            DispatchQueue.main.async { self.fps = rate }
+        }
+    }
+
+    private func applyBias(_ value: Double) {
+        guard let device = input?.device, device.minExposureTargetBias < device.maxExposureTargetBias,
+              (try? device.lockForConfiguration()) != nil else { return }
+        device.setExposureTargetBias(min(device.maxExposureTargetBias, max(device.minExposureTargetBias, Float(value))), completionHandler: nil)
+        device.unlockForConfiguration()
+    }
+
+    func expose(_ value: Double) {
+        queue.async { self.applyBias(value) }
+    }
+
+    func lockBalance(_ lock: Bool) {
+        queue.async {
+            let mode: AVCaptureDevice.WhiteBalanceMode = lock ? .locked : .continuousAutoWhiteBalance
+            guard let d = self.input?.device, d.isWhiteBalanceModeSupported(mode),
+                  (try? d.lockForConfiguration()) != nil else { return }
+            d.whiteBalanceMode = mode
+            d.unlockForConfiguration()
+            self.lockedBalance = lock
+            DispatchQueue.main.async { self.balanceLocked = lock }
+        }
+    }
+
+    func adjustDepth(_ value: FilmDepth) {
+        queue.async {
+            guard self.take == nil, value != .off, self.depth != .off else { return }
+            self.depth = value
+            if #available(iOS 26.0, *), let input = self.input, input.isCinematicVideoCaptureEnabled {
+                let format = input.device.activeFormat
+                let lower = format.minSimulatedAperture, upper = format.maxSimulatedAperture
+                guard lower > 0, upper >= lower else { return }
+                input.simulatedAperture = min(upper, max(lower, value.aperture))
+                let actual = input.simulatedAperture
+                DispatchQueue.main.async { self.aperture = actual }
+            }
+        }
+    }
+
     func rotate(_ value: AVCaptureVideoOrientation) {
         queue.async {
             self.pendingOrientation = value
@@ -418,7 +613,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     func setLook(_ value: FilmLook) {
         queue.async {
             guard self.take == nil else { return }
-            if self.look.scope != value.scope { self.resetFrames() }
+            if self.look.frame != value.frame { self.resetFrames() }
             self.look = value
         }
     }
@@ -464,9 +659,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let vertical = orientation == .portrait
         guard (h > w) == vertical, min(w,h) > 32 else { return }
         sourceSize = CGSize(width: w, height: h)
-        let short = Int((Double(max(w,h)) / 2.39 / 2).rounded()) * 2
-        let width = look.scope && vertical ? min(short, w) : w
-        let height = look.scope && !vertical ? min(short, h) : h
+        let (width, height) = look.frame.pixels(w, h)
         let size = CGSize(width: width, height: height)
         if pool != nil && size != outputSize {
             guard take == nil else { finish(note: "Frame size changed. Clip saved."); return }
@@ -497,9 +690,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if lens == .anamorphic && look.flares && allowsFlares && look.strength > 0 {
             points = lights(source, crop: crop, now: time.seconds)
         }
-        let subject = personDepth ? matte.composite(image, depth: depth, now: CACurrentMediaTime()) : image
-        let result = camera.gradedImage(subject, lens: lens, strength: look.strength,
+        let subject = personDepth ? matte.composite(image, depth: depth, oval: lens == .anamorphic && look.strength > 0, now: CACurrentMediaTime()) : image
+        let graded = camera.gradedImage(subject, lens: lens, strength: look.strength,
             style: look.style ? style : .neutral, lights: points, orientation: 1)
+        let result = look.print.render(graded)
         context.render(result, to: buffer, bounds: image.extent, colorSpace: colour)
         var displayed = false
         if renderer.isReadyForMoreMediaData {
@@ -532,7 +726,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             firstFrame = true
             DispatchQueue.main.async {
                 self.dim = false
-                self.quality = max(w,h) >= 1920 ? "1080p" : "720p"
+                self.quality = "\(width)×\(height)"
                 self.aspect = size.width / size.height
                 if self.phase == .opening { self.phase = .ready }
             }
@@ -556,6 +750,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if take.first == nil { take.writer.startSession(atSourceTime: time) }
         guard take.adaptor.append(buffer, withPresentationTime: time) else { finish(); return }
         take.last = time
+        take.lastWrite = CACurrentMediaTime()
         if take.first == nil { take.first = time }
         let elapsed = Int(time.seconds - (take.first?.seconds ?? time.seconds))
         if elapsed != take.lastSecond {
@@ -609,7 +804,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 try FileManager.default.createDirectory(at: self.folder, withIntermediateDirectories: true)
                 guard self.hasRoom() else { throw FilmError.storage }
                 let film = try FilmTake(directory: self.folder, width: Int(self.outputSize.width),
-                                        height: Int(self.outputSize.height), sound: self.mic != nil)
+                                        height: Int(self.outputSize.height), fps: self.captureRate, sound: self.mic != nil)
                 self.take = film
                 self.queue.asyncAfter(deadline: .now() + 4) { [weak self, weak film] in
                     guard let self, let film, self.take === film, film.first == nil else { return }
@@ -676,7 +871,18 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             request.addResource(with: .video, fileURL: url, options: nil)
         }) { success, error in
             self.queue.async {
-                if success { try? FileManager.default.removeItem(at: url) }
+                if success {
+                    // Move, never copy, the last take for instant playback and sharing.
+                    // A file still awaiting Photos authorization stays in PendingMovies.
+                    let last = FileManager.default.temporaryDirectory.appendingPathComponent("CamPro-\(url.lastPathComponent)")
+                    do {
+                        try FileManager.default.moveItem(at: url, to: last)
+                        DispatchQueue.main.async {
+                            if let old = self.lastClip { try? FileManager.default.removeItem(at: old) }
+                            self.lastClip = last
+                        }
+                    } catch { try? FileManager.default.removeItem(at: url) }
+                }
                 self.completed(success ? (note ?? "Saved to Photos") : "Clip kept in CamPro. Check Photos access and retry.")
             }
         }
@@ -720,15 +926,16 @@ private final class MovieMatte {
         lastRequest = -.infinity
     }
 
-    func composite(_ image: CIImage, depth: FilmDepth, now: Double) -> CIImage {
+    func composite(_ image: CIImage, depth: FilmDepth, oval: Bool, now: Double) -> CIImage {
         let bounds = image.extent
         let thermal = ProcessInfo.processInfo.thermalState
-        guard thermal != .serious, thermal != .critical else { return image }
-        if !busy && now - lastRequest >= 0.095 {
+        guard thermal != .critical else { return image }
+        let economy = thermal == .serious || ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !busy && now - lastRequest >= (economy ? 0.16 : 0.085) {
             busy = true
             lastRequest = now
             let generation = token
-            let scale = 448 / max(bounds.width, bounds.height)
+            let scale = (economy ? 320.0 : 448.0) / max(bounds.width, bounds.height)
             let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             worker.async { [self] in
                 let next = autoreleasepool { segment(small) }
@@ -744,10 +951,12 @@ private final class MovieMatte {
         let full = mask.transformed(by: CGAffineTransform(scaleX: bounds.width / mask.extent.width,
                                                          y: bounds.height / mask.extent.height))
             .clampedToExtent().applyingGaussianBlur(sigma: 2.5).cropped(to: bounds)
-        let half = image.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5))
-        let amount: Double = depth == .shallow ? 7 : (depth == .natural ? 4.5 : 2.4)
-        let blurred = half.clampedToExtent().applyingGaussianBlur(sigma: amount).cropped(to: half.extent)
-            .transformed(by: CGAffineTransform(scaleX: 2, y: 2))
+        let scale: CGFloat = economy ? 0.33 : 0.5
+        let transform = CGAffineTransform(scaleX: scale, y: scale * (oval ? 0.60 : 1))
+        let small = image.transformed(by: transform)
+        let radius: CGFloat = depth == .shallow ? 14 : (depth == .natural ? 9 : 4.8)
+        let blurred = small.clampedToExtent().applyingGaussianBlur(sigma: radius * scale).cropped(to: small.extent)
+            .transformed(by: transform.inverted())
         return image.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputMaskImageKey: full, kCIInputBackgroundImageKey: blurred
         ]).cropped(to: bounds)

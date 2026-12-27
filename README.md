@@ -1,35 +1,36 @@
-# Portrait Depth
+# CamPro 3.0
 
-Portrait Depth is a private SwiftUI camera app for iPhone 13 and later. Version 1 focuses on rear-camera Portrait capture with native AVFoundation depth delivery, Portrait Effects matte delivery when supported, and software-simulated 1×/2×/3× framing.
+A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinder. Main test device is iPhone 13. The deployment target is iOS 17. Camera capabilities are checked at runtime.
 
-The app intentionally saves the original HEIC representation returned by `AVCapturePhoto.fileDataRepresentation()` to the user’s Photos library. This preserves the depth and portrait auxiliary data path instead of saving only a flattened blur. Apple Photos may then expose its native Depth Control and focus-point editing when the captured camera format produces the required metadata.
+## Shoot a sequence
 
-## Version 1 controls
+- **Expansive landscape** — Rotate the phone, select Video, then tap the frame and speed control. Try Large format 1.43, 24 fps when available, Prime at low strength and Daylight film. Use Depth off to retain detail at a distance.
+- **Dialogue** — Use Wide 1.90 and Natural depth. In the ellipsis menu, lock white balance under stable lighting and enable focus marks. Tap the two positions in the shot, then switch between A and B during the take. Marks remember positions. Tap to focus again if a subject moves. In Cinematic, double-tap a subject to request tracking.
+- **Night street** — Try Scope 2.39, Anamorphic, highlight flares and Tungsten. Isolated lamps produce a stronger response than broad bright surfaces. Use the Light dial to protect highlights. Leave depth off in very low light.
+- **Short vertical clip** — Hold the phone upright for 9:16 and enable the grid. Tap play after saving to review or share the last take before leaving Video. The saved copy stays in Photos.
 
-The camera screen provides a rear-camera viewfinder, 1×/2×/3× zoom presets, pinch zoom, tap-to-focus and exposure, a subject/depth readiness indicator, and a single shutter button. There is no selfie mode, portrait video, filter system, or custom editor in this first version.
+### Recording details
 
-## Build and installation model
+The camera requests HD capture with a 720p fallback. Framing crops the same image for the finder and the H.264 movie. Full, Large format, Wide and Scope change the frame shape. Digital framing cannot increase the sensor size or field of view. Available 24, 25 and 30 fps choices depend on the active format. The frame menu shows the encoded dimensions. Dropped frames remain possible under load.
 
-The repository is intended to be connected to Codemagic. The `codemagic.yaml` workflow uses a macOS runner to build the app for `iphoneos` with code signing disabled, packages the resulting device `.app` inside `Payload/`, and uploads `PortraitCamera-unsigned.ipa` plus `SHA256SUMS.txt` as artifacts.
+Cinematic requests system depth on compatible configurations from iOS 26. People is the fallback using subject segmentation. Both render depth into the movie. Background blur cannot be adjusted in Photos after recording. The depth setting, lens, print, frame and orientation are fixed during a take. Exposure and focus remain accessible. Silent recording is supported. A movie that fails to save stays in app storage for retry.
 
-The IPA is deliberately unsigned. Sideloadly must sign it with the user’s Apple ID or developer provisioning setup before installing it on an iPhone. The app’s bundle identifier is `com.abhi.portraitdepth`; if the signing tool changes the identifier, the installed app will use that new identifier.
+## Photo and Portrait
 
-## Important hardware limitation
+- Hold a point to lock available autofocus and exposure. Tap to release. Open the controls next to the shutter for focus, ISO, exposure, crops and lenses.
+- In Portrait, the aperture button controls subject lighting and blur applied on save. Natural light with blur off keeps available depth without rendering additional blur. Soft fill lifts the subject. Studio and Low key also darken the background.
+- Keep unedited original is optional. A processed still gets a second uncropped camera file. Live Photos and RAW pairs use separate capture paths. Live temporarily suspends the current style and crop.
+- Photo styles and LUTs are rendered into the saved image. Optional Photos style compatibility uses the pinned Shalielie source and bundled profiles. Photos support varies by file and OS. Test before committing to a workflow.
 
-The iPhone 13 has no rear telephoto lens. The 2× and 3× choices therefore use sensor crop/enlargement rather than true telephoto optics. The app preserves the depth metadata from the active capture configuration, but the exact Portrait Effects matte availability depends on the device format and the scene, so the app reports readiness instead of pretending that every scene will produce a matte.
+## Build and release
 
-## Required permissions
+Clone recursively, or run git submodule update --init --recursive. Open PortraitCamera.xcodeproj in Xcode with the iOS 26 SDK or newer and Metal tools. GitHub Actions and Codemagic generate an unsigned iPhone IPA. Sign for the intended device before installation. Bundle ID is com.abhi.portraitdepth.
 
-The app requests camera access and add-only Photos access. It does not request read access to the photo library in version 1.
+Before distributing, configure an Apple team, signing and provisioning for the release archive. Verify the privacy manifest and actual data flows, provide privacy and support URLs, review compatibility of style metadata and redistribution rights for profile resources, and run archive validation. The third-party MIT notice is included in the bundle.
 
-## New style presets
+### Physical-device checks before release
 
-The camera now includes named, adjustable style presets inspired by newer-generation iPhone looks: Natural Bright, Warm Skin, Rich Color, Golden, Dramatic, Cool Contrast, and Monochrome. Each preset can be fine-tuned with the existing tone, colour, and palette controls before capture.
-
-These are app-created styles, not Apple’s private native Photographic Styles metadata. They are applied to the saved image by the app while the original camera/depth representation remains the fallback when the adjustment is neutral. The app does not claim the photo was captured by an iPhone 16 or iPhone 17.
-
-The Tone / Colour pad supports free movement in every direction. The palette slider uses a full colour gradient, and the style row supports both direct selection and vertical swipes to move through presets.
-
-## Cinematic Lens
-
-Cinematic Lens is a separate camera menu item with Classic, Portrait, Anamorphic, and Dream presets. These presets change the depth-based blur recipe used for the captured image; they are not colour filters. They need depth data from the camera, so the app saves a clean photo if depth data is unavailable.
+1. Test camera denial, Photos add-only denial and microphone denial separately. Verify silent capture and retry. Verify the last clip plays with sound, shares and returns to the finder.
+2. Record with both cameras at every offered speed and crop in portrait and both landscape orientations. Compare saved framing, focus position, clip duration, audio sync and motion against the finder. Switch modes rapidly and test an interruption and a background transition.
+3. Exercise native depth, People and Off. Check moving hair, dark scenes, a stationary background without people, switching between A and B, and flicker under indoor lights. Test a long take while watching heat, storage, dropped frames and memory.
+4. Verify RAW pairing, Live motion and return to the previous crop, the optional original, portrait lighting, and available depth in Photos. Test front-camera mirroring, manual controls, VoiceOver, Reduce Motion and the shortest landscape height.

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A10000010000000000000071 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000071 /* PrivacyInfo.xcprivacy */; };
 		A10000010000000000000001 /* PortraitCameraApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000001 /* PortraitCameraApp.swift */; };
 		A10000010000000000000002 /* CameraModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000002 /* CameraModel.swift */; };
 		A10000010000000000000003 /* CameraPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000003 /* CameraPreview.swift */; };
@@ -40,6 +41,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A20000010000000000000071 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PortraitCamera/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
 		A20000010000000000000000 /* PortraitCamera.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PortraitCamera.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A20000010000000000000001 /* PortraitCameraApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PortraitCameraApp.swift; sourceTree = "<group>"; };
 		A20000010000000000000002 /* CameraModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraModel.swift; sourceTree = "<group>"; };
@@ -111,6 +113,7 @@
 				A40000010000000000000003 /* Camera */,
 				A40000010000000000000004 /* UI */,
 				A20000010000000000000005 /* Info.plist */,
+				A20000010000000000000071 /* PrivacyInfo.xcprivacy */,
 				A20000010000000000000008 /* Assets.xcassets */,
 			);
 			sourceTree = "<group>";
@@ -213,6 +216,7 @@
 					BD000000000000000000000D /* Profiles in Resources */,
 				BD000000000000000000000E /* LICENSE in Resources */,
 				A10000010000000000000007 /* Assets.xcassets in Resources */,
+				A10000010000000000000071 /* PrivacyInfo.xcprivacy in Resources */,
 				);
 				runOnlyForDeploymentPostprocessing = 0;
 			};
@@ -295,7 +299,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 70;
+				CURRENT_PROJECT_VERSION = 71;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;
@@ -317,7 +321,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 70;
+				CURRENT_PROJECT_VERSION = 71;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;

@@ -1,6 +1,36 @@
 import SwiftUI
 import AVFoundation
 import Photos
+import AVKit
+
+private enum MovieTool: String, CaseIterable {
+    case lens = "Lens", print = "Film", light = "Light"
+}
+
+private struct TakeReview: View {
+    let url: URL
+    @State private var player: AVPlayer?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VideoPlayer(player: player)
+                .background(Color.black.ignoresSafeArea())
+                .navigationTitle("Last take").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                    }
+                }
+        }
+        .preferredColorScheme(.dark).tint(.white)
+        .onAppear { player = AVPlayer(url: url); player?.play() }
+        .onDisappear { player?.pause(); player = nil }
+    }
+}
 
 private struct MovieSurface: UIViewRepresentable {
     let display: AVSampleBufferDisplayLayer
@@ -27,6 +57,15 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     let picker: PickerBar
     let gallery: Gallery
     @AppStorage("videoNativeDepth") private var useNative = true
+    @AppStorage("videoFrame") private var frame: FilmFrame = .full
+    @AppStorage("videoRate") private var rate = 30
+    @AppStorage("videoGrid") private var grid = false
+    @State private var tool: MovieTool = .lens
+    @State private var bias = 0.0
+    @State private var reviewing = false
+    @State private var marksOn = false
+    @State private var marks: [CGPoint] = []
+    @State private var currentMark: Int?
     @State private var silentAlert = false
     @Environment(\.scenePhase) private var scene
     @Environment(\.verticalSizeClass) private var heightClass
@@ -73,10 +112,18 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     private var animation: Animation? {
         reduceMotion || !camera.tests.allows(.motion) ? nil : .snappy(duration: 0.22)
     }
-    private func open() {
+    private func resetPoints() {
         target = nil
+        marks.removeAll()
+        currentMark = nil
+    }
+
+    private func open() {
+        resetPoints()
         panel = false
-        movie.start(front: front, depth: depth, audio: audio, native: useNative, look: look, orientation: orientation)
+        bias = 0
+        look.frame = frame
+        movie.start(front: front, depth: depth, audio: audio, native: useNative, look: look, fps: rate, orientation: orientation)
     }
 
     var body: some View {
@@ -93,11 +140,13 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                     CameraGlassGroup { topBar }
                     if !panel { status }
                     Spacer(minLength: 0)
-                    if panel && ready {
+                    if panel && (ready || recording) {
                         tools.transition(.opacity.combined(with: .move(edge: .bottom)))
+                    } else if marksOn && movie.canSetFocus && (ready || recording) {
+                        markStrip
                     }
                     if landscape {
-                        if !panel {
+                        if !panel && canLeave {
                             picker.disabled(!canLeave).opacity(canLeave ? 1 : 0)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
@@ -107,7 +156,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                 .frame(width: usable, height: available)
                 if landscape {
                     VStack(spacing: 8) {
-                        gallery.disabled(!canLeave).opacity(canLeave ? 1 : 0)
+                        recent.disabled(!canLeave).opacity(canLeave ? 1 : 0)
                         controls
                         flip
                     }
@@ -116,7 +165,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                     .position(x: geo.size.width - side / 2, y: geo.size.height / 2)
                 } else {
                     HStack {
-                        gallery.disabled(!canLeave)
+                        recent.disabled(!canLeave)
                         Spacer(minLength: 4)
                         picker.disabled(!canLeave)
                         Spacer(minLength: 4)
@@ -135,12 +184,22 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
             movie.stop()
             releaseBackgroundTime()
         }
-        .onChange(of: orientation) { _, value in movie.rotate(value); target = nil }
+        .onChange(of: orientation) { _, value in movie.rotate(value); resetPoints() }
+        .onChange(of: frame) { _, value in resetPoints(); look.frame = value }
+        .onChange(of: movie.canSetFocus) { _, available in if !available { marksOn = false; resetPoints() } }
+        .sheet(isPresented: $reviewing, onDismiss: {
+            if scene == .active { open() } else { suspended = true }
+        }) {
+            if let url = movie.lastClip { TakeReview(url: url) }
+        }
         .onChange(of: look) { _, value in movie.setLook(value) }
         .onChange(of: movie.phase) { _, phase in
             if phase == .ready || phase == .unavailable { releaseBackgroundTime() }
+            if phase == .saving || phase == .opening { panel = false }
+            if phase == .opening { bias = 0; resetPoints() }
         }
         .onChange(of: scene) { _, value in
+            guard !reviewing else { return }
             if value == .background {
                 suspended = true
                 if backgroundTask == .invalid {
@@ -182,9 +241,23 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                         .exclusively(before: SpatialTapGesture().onEnded { focus($0.location, in: proxy.size, track: false) })
                 )
                 .overlay {
+                    if grid {
+                        Path { path in
+                            for index in 1...2 {
+                                let x = proxy.size.width * CGFloat(index) / 3
+                                let y = proxy.size.height * CGFloat(index) / 3
+                                path.move(to: CGPoint(x: x, y: 0))
+                                path.addLine(to: CGPoint(x: x, y: proxy.size.height))
+                                path.move(to: CGPoint(x: 0, y: y))
+                                path.addLine(to: CGPoint(x: proxy.size.width, y: y))
+                            }
+                        }.stroke(.white.opacity(0.42), lineWidth: 0.65).allowsHitTesting(false)
+                    }
                     if let target {
                         Image(systemName: trackRequested ? "scope" : "viewfinder").font(.system(size: 50, weight: .light))
-                            .shadow(radius: 4).position(target).allowsHitTesting(false)
+                            .shadow(radius: 4)
+                            .position(x: target.x * proxy.size.width, y: target.y * proxy.size.height)
+                            .allowsHitTesting(false)
                     }
                 }
         }
@@ -193,14 +266,64 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     private func focus(_ point: CGPoint, in size: CGSize, track: Bool) {
         if panel { panel = false; return }
         guard ready || recording, camera.tests.allows(.tapFocus), size.width > 0, size.height > 0 else { return }
+        guard movie.canSetFocus else { return }
+        let normalized = CGPoint(x: point.x / size.width, y: point.y / size.height)
+        if marksOn && marks.count < 2 {
+            currentMark = marks.count
+            marks.append(normalized)
+        } else { currentMark = nil }
+        aim(normalized, track: track || currentMark != nil)
+    }
+
+    private func aim(_ point: CGPoint, track: Bool) {
         trackRequested = track && movie.aperture > 0
-        movie.focus(CGPoint(x: point.x / size.width, y: point.y / size.height), track: trackRequested)
+        movie.focus(point, track: trackRequested)
         let id = UUID()
         focusID = id
         withAnimation(animation) { target = point }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
             if focusID == id { withAnimation(animation) { target = nil } }
         }
+    }
+
+    private var markStrip: some View {
+        HStack(spacing: 4) {
+            if marks.count < 2 {
+                Text(marks.isEmpty ? "Tap the frame to set A" : "Tap the frame to set B")
+                    .font(.caption.weight(.medium)).padding(.leading, 12)
+            }
+            ForEach(marks.indices, id: \.self) { index in
+                Button {
+                    guard marks.indices.contains(index) else { return }
+                    currentMark = index
+                    aim(marks[index], track: true)
+                } label: {
+                    Text(index == 0 ? "A" : "B").bold().frame(width: 52, height: 44)
+                        .foregroundStyle(currentMark == index ? Color.black : .white)
+                        .background(currentMark == index ? Color.white : .clear, in: Capsule())
+                }.accessibilityLabel(index == 0 ? "Focus on A" : "Focus on B")
+            }
+            Button { resetPoints() } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+            }.accessibilityLabel("Set new focus points").disabled(marks.isEmpty)
+            Button { marksOn = false; resetPoints() } label: {
+                Image(systemName: "xmark").frame(width: 44, height: 44)
+            }.accessibilityLabel("Close focus marks")
+        }
+        .padding(3).camProGlass(Capsule())
+        .sensoryFeedback(.selection, trigger: currentMark) { _, next in next != nil && !recording }
+    }
+
+    @ViewBuilder private var recent: some View {
+        if movie.lastClip != nil {
+            Button {
+                movie.stop()
+                reviewing = true
+            } label: {
+                Image(systemName: "play.fill").frame(width: 46, height: 46).camProGlass(Circle())
+            }.disabled(!ready && movie.phase != .unavailable)
+                .accessibilityLabel("Play and share last take")
+        } else { gallery }
     }
 
     private var flip: some View {
@@ -217,7 +340,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if canLeave {
                 Button {
                     audio.toggle()
@@ -230,25 +353,76 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                 .accessibilityLabel(audio ? "Mute microphone" : "Enable microphone")
             }
             Spacer(minLength: 0)
-            HStack(spacing: 8) {
-                if recording {
-                    Circle().frame(width: 8, height: 8)
-                    Text(String(format: "%02d:%02d", movie.seconds / 60, movie.seconds % 60))
-                        .monospacedDigit()
-                }
-                Text(movie.quality)
-                if movie.aperture > 0 { Text(String(format: "ƒ %.1f", movie.aperture)) }
-                else if movie.portraitEffect { Label("People", systemImage: "person.fill") }
-                if !canLeave && !movie.sound { Image(systemName: "mic.slash.fill") }
-            }.font(.caption.bold()).padding(.horizontal, 14).frame(height: 38).camProGlass(Capsule())
+            if canLeave {
+                Menu {
+                    Section(movie.quality + " pixels") {
+                        Picker("Framing", selection: $frame) {
+                            ForEach(FilmFrame.allCases, id: \.self) { choice in
+                                Text(choice.title + " · " + frameTitle(choice)).tag(choice)
+                            }
+                        }.pickerStyle(.inline)
+                    }
+                    Section("Frame rate") {
+                        if movie.rates.isEmpty { Text("Automatic") }
+                        ForEach(movie.rates, id: \.self) { value in
+                            Button {
+                                rate = value
+                                movie.setRate(value)
+                            } label: {
+                                if value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
+                                else { Text("\(value) fps") }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Text(frameTitle(frame))
+                        Text(movie.rates.isEmpty ? "Auto" : "\(movie.fps) fps")
+                        Image(systemName: "chevron.down").font(.caption2)
+                    }
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .frame(minHeight: 44).padding(.horizontal, 14).camProGlass(Capsule())
+                }.disabled(!ready).accessibilityLabel("Video frame and speed")
+                    .accessibilityValue("\(movie.quality), \(movie.fps) frames per second")
+            } else {
+                HStack(spacing: 8) {
+                    if recording {
+                        Circle().frame(width: 8, height: 8)
+                        Text(String(format: "%02d:%02d", movie.seconds / 60, movie.seconds % 60))
+                            .monospacedDigit().contentTransition(.numericText())
+                    } else { ProgressView().controlSize(.small) }
+                    if movie.balanceLocked { Text("WB").font(.caption.bold()) }
+                    if !movie.sound { Image(systemName: "mic.slash.fill") }
+                }.font(.headline).padding(.horizontal, 16).frame(height: 42).camProGlass(Capsule())
+            }
             Spacer(minLength: 0)
             if canLeave {
-                Button { look.scope.toggle() } label: {
-                    Text(look.scope ? "2.39" : (landscape ? "16:9" : "9:16"))
-                        .font(.caption.bold()).frame(width: 54, height: 44).camProGlass(Capsule())
-                }.disabled(!ready).accessibilityLabel("Change video aspect ratio")
+                Menu {
+                    Toggle("Focus marks A and B", isOn: Binding(get: { marksOn }, set: {
+                        marksOn = $0
+                        panel = false
+                        resetPoints()
+                    })).disabled(!movie.canSetFocus)
+                    Toggle("Lock white balance", isOn: Binding(get: { movie.balanceLocked }, set: movie.lockBalance))
+                        .disabled(!movie.canLockBalance)
+                    Toggle("Grid", isOn: $grid)
+                    Button("Exposure") { tool = .light; panel = true }
+                    Divider()
+                    Button("Reset video look") {
+                        look = FilmLook(lens: .off, frame: frame, flares: movie.allowsFlares)
+                        bias = 0
+                        movie.expose(0)
+                        if movie.balanceLocked { movie.lockBalance(false) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis").frame(width: 44, height: 44).camProGlass(Circle())
+                }.disabled(!ready).accessibilityLabel("Video controls")
             }
         }
+    }
+
+    private func frameTitle(_ choice: FilmFrame) -> String {
+        choice == .full && !landscape ? "9:16" : choice.rawValue
     }
 
     @ViewBuilder private var status: some View {
@@ -270,6 +444,9 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         if movie.phase == .opening { return movie.preparing }
         if movie.phase == .starting { return "Starting recording…" }
         if let message = movie.message, message != "Saved to Photos" { return message }
+        if !recording && ready && rate != movie.fps && !movie.rates.isEmpty && !movie.rates.contains(rate) {
+            return "\(movie.fps) fps on this camera"
+        }
         if movie.dim { return "More light needed for depth" }
         if movie.silentFallback { return "Microphone unavailable · Silent video" }
         if !recording && camera.tests.active { return "Advanced overrides active" }
@@ -279,13 +456,17 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     private var controls: some View {
         let layout = landscape ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
-            Button { panel.toggle() } label: {
+            Button {
+                if recording { tool = .light }
+                panel.toggle()
+            } label: {
                 VStack(spacing: 3) {
-                    Image(systemName: panel ? "chevron.down" : "camera.filters")
-                    Text(look.lens == .off ? "Lens" : look.lens.rawValue)
+                    Image(systemName: panel ? "chevron.down" : (recording ? "plusminus" : "camera.filters"))
+                    Text(recording ? String(format: "%+.1f EV", bias) : (look.print == .clean ? (look.lens == .off ? "Looks" : look.lens.rawValue) : look.print.rawValue))
                         .font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
                 }.frame(width: 74, height: 46).camProGlass(Capsule())
-            }.disabled(!ready).opacity(recording ? 0 : 1)
+            }.disabled(!ready && !recording)
+                .accessibilityLabel(panel ? "Close controls" : (recording ? "Adjust exposure" : "Lens, film and light"))
             if !landscape { Spacer(minLength: 0) }
             Button {
                 panel = false
@@ -323,8 +504,10 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                 Divider()
                 ForEach(FilmDepth.allCases, id: \.self) { choice in
                     Button {
+                        guard choice != depth else { return }
+                        let changeCamera = depth == .off || choice == .off
                         depth = choice
-                        open()
+                        if changeCamera { open() } else { movie.adjustDepth(choice) }
                     } label: {
                         if choice == depth { Label(choice.rawValue, systemImage: "checkmark") }
                         else { Text(choice.rawValue) }
@@ -332,57 +515,103 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                 }
             } label: {
                 VStack(spacing: 3) {
-                    Image(systemName: "circle.dashed.inset.filled")
-                    Text(movie.aperture > 0 || movie.portraitEffect ? depth.rawValue : "Depth off").font(.caption2.bold())
+                    if movie.aperture > 0 {
+                        Text(String(format: "ƒ %.1f", movie.aperture)).monospacedDigit().font(.subheadline.bold())
+                    } else { Image(systemName: movie.portraitEffect ? "person.fill" : "circle.dashed") }
+                    Text(movie.aperture > 0 ? "Cinematic" : (movie.portraitEffect ? "People" : "Depth off"))
+                        .font(.caption2.bold())
                 }.frame(width: 74, height: 46).camProGlass(Capsule())
             }.disabled(!movie.allowsDepth || (!ready && movie.phase != .unavailable)).opacity(recording ? 0 : 1)
         }
     }
 
     private var tools: some View {
-        VStack(spacing: 10) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(CinematicLensEffect.allCases.filter { $0 != .swirl }) { lens in
+        VStack(spacing: 6) {
+            if !recording {
+                Picker("Movie tools", selection: $tool) {
+                    ForEach(MovieTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented)
+            }
+            if tool == .light || recording {
+                HStack {
+                    Text(String(format: "%+.1f EV", bias)).monospacedDigit()
+                    Spacer()
+                    if movie.canLockBalance {
                         Button {
-                            look.lens = lens
+                            movie.lockBalance(!movie.balanceLocked)
                         } label: {
-                            Text(lens == .off ? "Clean" : lens.rawValue)
-                                .font(.subheadline.weight(.semibold)).padding(.horizontal, 14).frame(height: 44)
-                                .foregroundStyle(look.lens == lens ? .black : .white)
-                                .background(look.lens == lens ? Color.white : Color.clear, in: Capsule())
-                        }.disabled(!movie.allowsLens)
+                            Label("WB", systemImage: movie.balanceLocked ? "lock.fill" : "lock.open")
+                                .padding(.horizontal, 10).frame(height: 44)
+                        }.accessibilityLabel(movie.balanceLocked ? "Unlock white balance" : "Lock white balance")
+                    }
+                    Button("Reset") { bias = 0; movie.expose(0) }.frame(minHeight: 44)
+                }.font(.subheadline.weight(.semibold))
+                if movie.biasRange.lowerBound < movie.biasRange.upperBound {
+                    CameraDial(value: Binding(get: { bias }, set: {
+                        bias = ($0 * 10).rounded() / 10
+                        movie.expose(bias)
+                    }), limits: movie.biasRange, label: "Exposure", start: "sun.min", end: "sun.max")
+                }
+            } else if tool == .lens {
+                ScrollViewReader { reader in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(CinematicLensEffect.allCases.filter { $0 != .swirl }) { lens in
+                                chip(lens == .off ? "Clean" : lens.rawValue, selected: look.lens == lens) {
+                                    look.lens = lens
+                                }.id(lens).disabled(!movie.allowsLens)
+                            }
+                        }
+                    }.onChange(of: look.lens, initial: true) { _, lens in
+                        reader.scrollTo(lens, anchor: .center)
                     }
                 }
-            }
-            if look.lens != .off {
-                HStack {
-                    Text("Strength").font(.caption)
-                    Slider(value: $look.strength, in: 0...1).accessibilityLabel("Lens strength")
-                    Text(look.strength, format: .percent.precision(.fractionLength(0))).font(.caption.monospacedDigit())
+                if look.lens != .off && movie.allowsLens {
+                    HStack {
+                        CameraDial(value: $look.strength, limits: 0...1, label: "Lens strength", start: "minus", end: "plus")
+                        Text(look.strength, format: .percent.precision(.fractionLength(0))).font(.caption.monospacedDigit())
+                            .frame(minWidth: 38)
+                        if look.lens == .anamorphic && movie.allowsFlares {
+                            Button { look.flares.toggle() } label: {
+                                Image(systemName: look.flares ? "sparkles" : "sparkle")
+                                    .frame(width: 44, height: 44)
+                            }.accessibilityLabel("Highlight flares").accessibilityValue(look.flares ? "On" : "Off")
+                        }
+                    }
                 }
-            }
-            HStack {
-                if movie.hasStyle || look.lens == .anamorphic { Text("Movie look").foregroundStyle(.secondary) }
-                Spacer()
-                if look.lens == .anamorphic && movie.allowsFlares {
-                    Toggle("Flare", isOn: $look.flares)
+                if !landscape {
+                    Text(movie.portraitEffect ? "Depth follows visible people only." :
+                        (movie.aperture > 0 && movie.canSetFocus ? "Tap to focus. Double-tap to track." : "Choose a lens to shape contrast and detail."))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                if movie.hasStyle { Toggle("Style", isOn: $look.style) }
-                Spacer()
-            }
-            .toggleStyle(.button).font(.caption.bold())
-            if audio && !movie.sound {
-                Text("Microphone unavailable. Check access or switch off audio.").font(.caption)
-            } else if movie.portraitEffect {
-                Text("People only · Background blur follows visible people.").font(.caption).foregroundStyle(.secondary)
-            } else if movie.aperture > 0 && camera.tests.allows(.tapFocus) {
-                Text("Tap to shift focus. Double-tap to track a subject.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        ForEach(FilmPrint.allCases, id: \.self) { print in
+                            chip(print.rawValue, selected: look.print == print) { look.print = print }
+                        }
+                    }
+                }
+                if movie.hasStyle {
+                    Toggle("Include current Photo style", isOn: $look.style)
+                        .font(.subheadline).frame(minHeight: 44).tint(Color(white: 0.5))
+                } else {
+                    Text("Set a style or LUT in Photo to use it here.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(12).frame(maxWidth: 500)
-        .background(.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .camProGlass(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .cameraPanel()
+    }
+
+    private func chip(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text).font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .foregroundStyle(selected ? Color.black : .white)
+                .background(selected ? Color.white : .clear, in: Capsule())
+        }.accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func requestRecording() {

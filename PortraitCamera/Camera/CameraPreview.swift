@@ -9,6 +9,7 @@ struct CameraPreview: UIViewRepresentable {
     let videoOrientation: AVCaptureVideoOrientation
     let isMirrored: Bool
     let onTap: (CGPoint, CGPoint) -> Void
+    let onHold: (CGPoint, CGPoint) -> Void
     var onZoomChanged: ((CGFloat) -> Void)? = nil
 
     func makeUIView(context: Context) -> PreviewView {
@@ -16,6 +17,7 @@ struct CameraPreview: UIViewRepresentable {
         view.apply(
             session: session,
             onTap: onTap,
+            onHold: onHold,
             orientation: videoOrientation,
             isMirrored: isMirrored,
             digitalZoom: max(1.0, zoomFactor / max(deviceZoomFactor, 1.0)),
@@ -31,6 +33,7 @@ struct CameraPreview: UIViewRepresentable {
         view.apply(
             session: session,
             onTap: onTap,
+            onHold: onHold,
             orientation: videoOrientation,
             isMirrored: isMirrored,
             digitalZoom: max(1.0, zoomFactor / max(deviceZoomFactor, 1.0)),
@@ -47,6 +50,7 @@ final class PreviewView: UIView {
     private var pinchStartZoom: CGFloat = 1.0
 
     var onTap: ((CGPoint, CGPoint) -> Void)?
+    var onHold: ((CGPoint, CGPoint) -> Void)?
     var onZoomChanged: ((CGFloat) -> Void)?
 
     override init(frame: CGRect) {
@@ -66,6 +70,10 @@ final class PreviewView: UIView {
         layer.addSublayer(previewLayer)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(handleHold(_:)))
+        hold.minimumPressDuration = 0.45
+        addGestureRecognizer(hold)
+        tap.require(toFail: hold)
         addGestureRecognizer(tap)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         addGestureRecognizer(pinch)
@@ -74,6 +82,7 @@ final class PreviewView: UIView {
     func apply(
         session: AVCaptureSession,
         onTap: @escaping (CGPoint, CGPoint) -> Void,
+        onHold: @escaping (CGPoint, CGPoint) -> Void,
         orientation: AVCaptureVideoOrientation,
         isMirrored: Bool,
         digitalZoom: CGFloat,
@@ -83,6 +92,7 @@ final class PreviewView: UIView {
             previewLayer.session = session
         }
         self.onTap = onTap
+        self.onHold = onHold
         self.onZoomChanged = onZoomChanged
         setVideoOrientation(orientation)
         setVideoMirroring(isMirrored)
@@ -140,6 +150,13 @@ final class PreviewView: UIView {
         guard gesture.state == .began || gesture.state == .changed else { return }
         let desired = min(max(pinchStartZoom * gesture.scale, 1.0), 5.0)
         onZoomChanged?(desired)
+    }
+
+    @objc private func handleHold(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let point = gesture.location(in: self)
+        let converted = previewLayer.convert(point, from: layer)
+        onHold?(point, previewLayer.captureDevicePointConverted(fromLayerPoint: converted))
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
