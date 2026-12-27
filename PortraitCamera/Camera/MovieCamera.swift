@@ -23,7 +23,7 @@ enum FilmFrame: String, CaseIterable {
     case full = "16:9", large = "1.43", wide = "1.90", scope = "2.39"
     var title: String {
         switch self {
-        case .full: return "Full frame"
+        case .full: return "Standard"
         case .large: return "Large format"
         case .wide: return "Wide"
         case .scope: return "Scope"
@@ -372,6 +372,13 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func open() {
         guard active, take == nil, !saving else { return }
         close()
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
+            DispatchQueue.main.async {
+                self.phase = .unavailable
+                self.message = "Allow camera access in Settings to record video."
+            }
+            return
+        }
         let ticket = generation
         if wantsSound && route != .silent && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
@@ -397,7 +404,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let maxBias = max(0, min(2, Double(device.maxExposureTargetBias)))
             restoreBias = device.exposureTargetBias
             restoreBalance = device.whiteBalanceMode
-            if maxBias > minBias { applyBias(0) }
+            if maxBias > minBias && device.exposureTargetBias != 0 { applyBias(0) }
             monitor(capture)
             capture.startRunning()
             if !capture.isRunning {
@@ -422,7 +429,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             personDepth = useMatte
             let missingAudio = wantsSound && !hasAudio
             DispatchQueue.main.async {
-                self.rates = supported
+                self.rates = supported.contains(actualRate) ? supported : []
                 self.fps = actualRate
                 self.canLockBalance = balance
                 self.balanceLocked = false
@@ -533,7 +540,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func applyRate(_ requested: Int, to source: AVCaptureDeviceInput, supported: [Int]) {
         let device = source.device
-        let rate = supported.contains(requested) ? requested : (supported.contains(30) ? 30 : supported.last)
+        let rate = [requested, 30, 25, 24].first { supported.contains($0) }
         if let rate, (try? device.lockForConfiguration()) != nil {
             let step = CMTime(value: 1, timescale: CMTimeScale(rate))
             // Widen the old range first. Never create an inverted duration interval.
@@ -554,7 +561,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.requestedRate = value
             self.applyRate(value, to: input, supported: choices)
             let rate = self.captureRate
-            DispatchQueue.main.async { self.fps = rate }
+            DispatchQueue.main.async {
+                self.fps = rate
+                if rate != value { self.message = "Frame rate unavailable on this camera" }
+            }
         }
     }
 
@@ -685,7 +695,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let crop = CGRect(x: (w - width)/2, y: (h - height)/2, width: width, height: height)
         let image = CIImage(cvPixelBuffer: source).cropped(to: crop)
             .transformed(by: CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
-        let lens: CinematicLensEffect = allowsLens ? look.lens : .off
+        let lens: CinematicLensEffect = allowsLens && look.strength > 0 ? look.lens : .off
         var points: [SIMD4<Float>] = []
         if lens == .anamorphic && look.flares && allowsFlares && look.strength > 0 {
             points = lights(source, crop: crop, now: time.seconds)
