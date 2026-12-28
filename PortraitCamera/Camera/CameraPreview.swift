@@ -212,7 +212,7 @@ final class EffectDisplay {
                 }
                 let lights = lightPositions(buffer, state: state, target: drawable.texture)
                 // Only Smooth opts into the cheaper single-pass approximation.
-                if !state.fastShader || state.quality != .smooth || state.style.print != .clean || !encode(buffer, state: state, lights: lights,
+                if !state.fastShader || state.quality != .smooth || !encode(buffer, state: state, lights: lights,
                                                         target: drawable.texture, command: command) {
                     let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
                     let source = CIImage(cvPixelBuffer: buffer)
@@ -336,9 +336,16 @@ final class EffectDisplay {
             SIMD4<Float>(Float(style.tone / 100), Float(style.color / 100), Float(style.palette), Float(style.highlights)),
             SIMD4<Float>(Float(texture), Float(style.intensity), Float(style.grain), Float(style.vibrance)),
             SIMD4<Float>(Float(style.mix), state.peaking ? 1 : 0, 0, 0),
-            .zero, .zero, .zero
+            .zero, .zero, .zero, .zero, .zero
         ]
         for (i, point) in lights.prefix(2).enumerated() { params[4 + i] = point }
+        if let film = style.print.parameters(amount: style.density) {
+            let p = film.points, g = film.gain, o = film.offset
+            params[3].z = 1
+            params[6] = SIMD4<Float>(Float(p[0]), Float(p[1]), Float(p[2]), Float(p[3]))
+            params[7] = SIMD4<Float>(Float(g.x), Float(g.y), Float(g.z), Float(p[4]))
+            params[8] = SIMD4<Float>(Float(o.x), Float(o.y), Float(o.z), Float(film.saturation))
+        }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(y, index: 0)
         encoder.setTexture(uv, index: 1)

@@ -68,6 +68,7 @@ private final class FilmTake {
     var lastSecond = -1
     var audioPackets = 0
     var audioSignal = false
+    var audioGap = false
     var lastAudio: CMTime?
     var lastAudioWrite = CACurrentMediaTime()
     var frames = 0
@@ -186,6 +187,12 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private let queue: DispatchQueue
     private var session: AVCaptureSession?
     private var input: AVCaptureDeviceInput?
+    // During a speed change, route already describes the next session. Only the
+    // attached input knows whether AVFoundation currently owns the focus mode.
+    private var cinematicActive: Bool {
+        if #available(iOS 26.0, *) { return input?.isCinematicVideoCaptureEnabled == true }
+        return false
+    }
     private var output: AVCaptureVideoDataOutput?
     private var mic: AVCaptureAudioDataOutput?
     private var look = FilmLook()
@@ -277,10 +284,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             session.stopRunning()
             // Do not carry a video white balance lock or EV offset back to stills.
             if let d = input?.device, (try? d.lockForConfiguration()) != nil {
-                if let smooth = restoreSmoothFocus, d.isSmoothAutoFocusSupported {
+                if !cinematicActive, let smooth = restoreSmoothFocus, d.isSmoothAutoFocusSupported {
                     d.isSmoothAutoFocusEnabled = smooth
                 }
-                if route == .wide && d.isFocusModeSupported(.continuousAutoFocus) {
+                if !cinematicActive && d.isFocusModeSupported(.continuousAutoFocus) {
                     if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
                     d.focusMode = .continuousAutoFocus
                 }
@@ -384,6 +391,11 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             if take.audio != nil, take.first != nil && now - take.lastAudioWrite > 2 {
                 micState(.noSignal)
                 finish(note: "Microphone disconnected. Check the saved clip.")
+            } else if take.audio != nil, take.first != nil && now - audio.lastSignal > 2 {
+                // A host can keep sending zero-filled packets. Keep the picture
+                // rolling, show the loss immediately and flag it at review.
+                take.audioGap = true
+                micState(.noSignal)
             }
             return
         }
@@ -467,7 +479,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let actualRate = captureRate
             factor = requestedSlow && [60,120,240].contains(actualRate) ? actualRate / 30 : 1
             let slow = factor
-            if route == .wide && device.isFocusModeSupported(.continuousAutoFocus),
+            if !cinematicActive && device.isFocusModeSupported(.continuousAutoFocus),
                (try? device.lockForConfiguration()) != nil {
                 if device.isSmoothAutoFocusSupported {
                     restoreSmoothFocus = device.isSmoothAutoFocusEnabled
@@ -680,7 +692,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         orientation = pendingOrientation
         output?.connection(with: .video)?.videoOrientation = orientation
         resetFrames()
-        if let device = input?.device, route == .wide,
+        if let device = input?.device, !cinematicActive,
            device.isFocusModeSupported(.continuousAutoFocus), (try? device.lockForConfiguration()) != nil {
             if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
             device.focusMode = .continuousAutoFocus
@@ -709,6 +721,14 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         queue.async {
             guard self.options.allows(.tapFocus), let device = self.input?.device,
                   let output = self.output, self.outputSize != .zero else { return }
+            // A fixed-focus selfie camera can still choose whether to blur the
+            // background. Avoid promising an optical focus lock on that camera.
+            if self.personDepth {
+                self.focusPoint = point
+                self.matte.invalidate()
+            }
+            guard self.cinematicActive ||
+                    (device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)) else { return }
             let native = self.sourceSize
             let x = (native.width - self.outputSize.width) / 2 + self.outputSize.width * point.x
             let y = (native.height - self.outputSize.height) / 2 + self.outputSize.height * point.y
@@ -723,12 +743,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                     device.setCinematicVideoTrackingFocus(at: target, focusMode: track ? .strong : .weak)
                 }
                 DispatchQueue.main.async { self.focusFixed = fixed }
-            } else if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus) {
+            } else {
                 let hold = (fixed || track) && device.isFocusModeSupported(.autoFocus)
                 device.focusPointOfInterest = target
                 device.focusMode = hold ? .autoFocus : .continuousAutoFocus
-                self.focusPoint = point
-                self.matte.invalidate()
                 DispatchQueue.main.async { self.focusFixed = hold }
             }
         }
@@ -847,7 +865,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         take.frames += 1
         take.last = time
         take.lastWrite = CACurrentMediaTime()
-        if take.first == nil { take.first = time }
+        if take.first == nil {
+            take.first = time
+            take.lastAudioWrite = take.lastWrite
+        }
         let elapsed = Int(time.seconds - (take.first?.seconds ?? time.seconds))
         if elapsed != take.lastSecond {
             take.lastSecond = elapsed
@@ -1005,24 +1026,30 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 cadenceWarning = "Frames dropped. Try a lower rate or a lighter look."
             }
         }
-        let warning = note ?? cadenceWarning
-        Task.detached(priority: .userInitiated) { [self] in
+        let warning = note ?? (film.audioGap ? "Microphone signal dropped. Review the sound." : cadenceWarning)
+        // Only send the immutable file details to the export task. The writer
+        // and its pool can be released before the second encoder starts.
+        let url = film.url
+        let factor = film.slowFactor
+        let submit: (String?) -> Void = { [self] status in
+            queue.async { self.save(url, note: status) }
+        }
+        Task.detached(priority: .userInitiated) {
             var status = warning
             var hasAudio = false
             if expectsSound {
-                let tracks = try? await AVURLAsset(url: film.url).loadTracks(withMediaType: .audio)
+                let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .audio)
                 hasAudio = tracks?.isEmpty == false
                 if !hasAudio || !signal { status = "No usable audio detected. Check microphone access and retry." }
             }
-            if film.slowFactor > 1 {
+            if factor > 1 {
                 do {
-                    try await SlowMovie.render(film.url, factor: film.slowFactor, expectAudio: hasAudio)
+                    try await SlowMovie.render(url, factor: factor, expectAudio: hasAudio)
                 } catch {
                     status = "Slow motion export failed. Kept the original high-speed clip."
                 }
             }
-            let result = status
-            queue.async { self.save(film.url, note: result) }
+            submit(status)
         }
     }
 

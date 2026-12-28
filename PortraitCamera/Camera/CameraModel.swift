@@ -77,8 +77,16 @@ enum FilmPrint: String, CaseIterable {
         }
     }
 
-    func render(_ input: CIImage, amount: Double) -> CIImage {
-        guard self != .clean, amount > 0 else { return input }
+    struct Parameters {
+        let points: [CGFloat]
+        let saturation: Double
+        let gain: SIMD3<Double>
+        let offset: SIMD3<Double>
+    }
+
+    // One set of controls for the lower-cost Metal preview and the full render.
+    func parameters(amount: Double) -> Parameters? {
+        guard amount > 0 else { return nil }
         let points: [CGFloat]
         let saturation: Double
         let gain: SIMD3<Double>
@@ -99,21 +107,31 @@ enum FilmPrint: String, CaseIterable {
         case .silver:
             points = [0.013, 0.208, 0.518, 0.811, 0.985]; saturation = 0
             gain = SIMD3(repeating: 1); offset = .zero
-        case .clean: return input
+        case .clean: return nil
         }
         // Interpolate parameters instead of rendering two full images for a mix.
         let t = min(1, amount)
-        func point(_ index: Int) -> CIVector {
+        let tones = points.indices.map { index -> CGFloat in
             let x = CGFloat(index) * 0.25
-            return CIVector(x: x, y: x + (points[index] - x) * CGFloat(t))
+            return x + (points[index] - x) * CGFloat(t)
+        }
+        let neutral = SIMD3<Double>(repeating: 1)
+        return Parameters(points: tones, saturation: 1 + (saturation - 1) * t,
+                          gain: neutral + (gain - neutral) * t, offset: offset * t)
+    }
+
+    func render(_ input: CIImage, amount: Double) -> CIImage {
+        guard let values = parameters(amount: amount) else { return input }
+        func point(_ index: Int) -> CIVector {
+            CIVector(x: CGFloat(index) * 0.25, y: values.points[index])
         }
         let curve = input.applyingFilter("CIToneCurve", parameters: [
             "inputPoint0": point(0), "inputPoint1": point(1), "inputPoint2": point(2),
             "inputPoint3": point(3), "inputPoint4": point(4)
-        ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 + (saturation - 1) * t])
+        ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: values.saturation])
         guard self != .silver else { return curve }
-        let g = SIMD3<Double>(repeating: 1) + (gain - SIMD3<Double>(repeating: 1)) * t
-        let o = offset * t
+        let g = values.gain
+        let o = values.offset
         return curve.applyingFilter("CIColorMatrix", parameters: [
             "inputRVector": CIVector(x: CGFloat(g.x), y: 0, z: 0, w: 0),
             "inputGVector": CIVector(x: 0, y: CGFloat(g.y), z: 0, w: 0),

@@ -86,6 +86,18 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     if (textureMode == 2) rgb += max(nearby - 0.45f,0.0f) * (0.4f * amount);
     if (textureMode == 3)
         rgb = (mix(rgb,float3(dot(rgb,weights)),amount * 0.28f) - 0.5f) * (1 + amount * 0.22f) + 0.5f;
+    // Smooth preview approximates the five-point print curve in this same pass.
+    if (args[3].z > 0) {
+        float4 stops = args[6];
+        float3 u = saturate(rgb) * 4.0f;
+        float3 c = stops.x + saturate(u) * (stops.y - stops.x)
+                 + saturate(u - 1.0f) * (stops.z - stops.y)
+                 + saturate(u - 2.0f) * (stops.w - stops.z)
+                 + saturate(u - 3.0f) * (args[7].w - stops.w);
+        float3 linearRGB = c * c;
+        linearRGB = mix(float3(dot(linearRGB, weights)), linearRGB, args[8].w);
+        rgb = sqrt(saturate(linearRGB * args[7].xyz + args[8].xyz));
+    }
     if (args[2].z > 0) {
         float noise = fract(52.982f * fract(dot(float2(gid), float2(0.06711,0.00584)))) - 0.5f;
         rgb += noise * args[2].z * 0.085f * (1 - abs(2 * luma - 1));

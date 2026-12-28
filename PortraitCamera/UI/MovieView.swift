@@ -297,9 +297,9 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     private func focus(_ point: CGPoint, in size: CGSize, track: Bool, hold: Bool = false) {
         if panel { panel = false; return }
         guard ready || recording, camera.tests.allows(.tapFocus), size.width > 0, size.height > 0 else { return }
-        guard movie.canSetFocus else { return }
+        guard movie.canSetFocus || movie.portraitEffect else { return }
         let normalized = CGPoint(x: min(1, max(0, point.x / size.width)), y: min(1, max(0, point.y / size.height)))
-        if marksOn && marks.count < 2 {
+        if marksOn && movie.canSetFocus && marks.count < 2 {
             currentMark = marks.count
             marks.append(normalized)
         } else { currentMark = nil }
@@ -466,8 +466,8 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
             Spacer(minLength: 0)
             if canLeave {
                 Menu {
-                    if movie.canSetFocus {
-                        Button("Resume autofocus", systemImage: "viewfinder") {
+                    if movie.canSetFocus || (movie.portraitEffect && camera.tests.allows(.tapFocus)) {
+                        Button(movie.canSetFocus ? "Resume autofocus" : "Reset depth selection", systemImage: "viewfinder") {
                             currentMark = nil
                             movie.resumeFocus()
                         }
@@ -521,7 +521,9 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         if let message = movie.message, message != "Saved to Photos" { return message }
         if movie.microphone == .permission { return "Microphone permission needed · Tap mic" }
         if movie.microphone == .checking { return "Checking microphone…" }
-        if movie.microphone == .unavailable || movie.microphone == .noSignal { return "No audio input · Tap mic to retry" }
+        if movie.microphone == .unavailable || movie.microphone == .noSignal {
+            return recording ? "No microphone signal" : "No audio input · Tap mic to retry"
+        }
         if movie.focusFixed { return "Focus held · Tap to release" }
         if movie.slowFactor > 1 && !recording { return "Slow motion · Full frame, no effects" }
         if !recording && ready && rate != movie.fps && !movie.rates.isEmpty && !movie.rates.contains(rate) {
@@ -669,8 +671,8 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                         }
                     }
                 }
-                if !landscape {
-                    Text(movie.portraitEffect ? "Tap a person for blur. Tap elsewhere for clear focus." :
+                if !landscape && camera.tests.allows(.tapFocus) && (movie.portraitEffect || movie.canSetFocus) {
+                    Text(movie.portraitEffect ? "Tap a person for background blur. Tap elsewhere to keep detail." :
                         (movie.aperture > 0 ? "Hold for fixed focus. Double-tap to track." : "Tap to focus. Hold to keep the distance."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
