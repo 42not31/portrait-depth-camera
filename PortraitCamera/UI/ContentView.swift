@@ -1325,6 +1325,35 @@ private struct StyleEditor: View {
     @State private var stylePage = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var filmControls: some View {
+        VStack(spacing: 12) {
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(FilmPrint.allCases, id: \.self) { stock in
+                            let selected = styles.value.print == stock
+                            Button {
+                                camera.updateTexture { $0.print = stock }
+                            } label: {
+                                Text(stock.rawValue).font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 14).frame(minHeight: 44)
+                                    .foregroundStyle(selected ? Color.black : .white)
+                                    .background(selected ? Color.white : .clear, in: Capsule())
+                            }.id(stock).accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                }.onChange(of: styles.value.print, initial: true) { _, stock in
+                    reader.scrollTo(stock, anchor: .center)
+                }
+            }
+            Text(camera.tests.allows(.texture) ? styles.value.print.description : "Enable Texture in Advanced to use film.")
+                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            StyleDial(title: "Film strength", value: adjustment(\.density), symbol: "film")
+                .disabled(styles.value.print == .clean).opacity(styles.value.print == .clean ? 0.45 : 1)
+        }
+        .disabled(!camera.tests.allows(.texture))
+    }
+
     private func adjustment(_ path: WritableKeyPath<PhotoStyleAdjustment, Double>) -> Binding<Double> {
         Binding(get: { styles.value[keyPath: path] }, set: { value in
             camera.updateTexture { $0[keyPath: path] = value }
@@ -1336,11 +1365,14 @@ private struct StyleEditor: View {
             Picker("Styles", selection: $stylePage) {
                 Text("Palette").tag(0)
                 Text("Light").tag(3)
+                Text("Film").tag(4)
                 Text("Texture").tag(1)
                 Text("LUTs").tag(2)
             }.pickerStyle(.segmented).frame(maxWidth: .infinity)
             if stylePage == 2 {
                 LUTStudio(camera: camera, styles: styles)
+            } else if stylePage == 4 {
+                filmControls
             } else if stylePage == 3 {
                 VStack(spacing: 6) {
                     StyleDial(title: "Highlights", value: adjustment(\.highlights), symbol: "sun.max")

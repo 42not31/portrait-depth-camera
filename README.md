@@ -1,6 +1,14 @@
-# CamPro 3.0
+# CamPro 3.1
 
 A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinder. Main test device is iPhone 13. The deployment target is iOS 17. Camera capabilities are checked at runtime.
+
+## Build 72
+
+- **Speed** — Open the frame and speed menu. Video offers 24, 25, 30, 50 and 60 fps where supported. Selecting a speed changes the camera format. The active frame rate appears in the finder. A saved preference takes priority over the 60 fps default.
+- **Slow motion** — Choose 2× at 60 fps, 4× at 120 fps or 8× at 240 fps when offered. Shoot in bright light. Slow motion uses the full uncropped video frame and temporarily suspends grading and synthetic depth. Capture uses camera buffers directly. The app retimes sound and picture together for 30 fps playback. Sound will be lower in pitch. Allow extra time and storage for export. An export failure keeps the original high-speed take.
+- **Audio** — Wait for the input meter. If it stays off, tap the mic to reconnect. Check Settings → Privacy & Security → Microphone for CamPro or the copy of LiveContainer that launches it. Close other recorders or disconnect a headset and retry. Capture without audio requires explicitly choosing Mute microphone.
+- **Focus** — Tap to refocus. Hold for a fixed distance where available. Tap again to release. The regular camera uses smooth autofocus where available. Cinematic supports double-tap tracking. Depth is reserved for 30 fps or below. At higher rates use the depth button to switch back.
+- **Film** — The same adjustable Daylight, Tungsten, Amber, Coast and Silver profiles are in Styles → Film for stills and Looks → Film for normal-speed video. A selected video print replaces the inherited photo print. Other enabled style adjustments carry over.
 
 ## Shoot a sequence
 
@@ -11,7 +19,7 @@ A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinde
 
 ### Recording details
 
-The camera requests HD capture with a 720p fallback. Framing crops the same image for the finder and the H.264 movie. Full, Large format, Wide and Scope change the frame shape. Digital framing cannot increase the sensor size or field of view. Available 24, 25 and 30 fps choices depend on the active format. The frame menu shows the encoded dimensions. Dropped frames remain possible under load.
+The camera requests HD capture with a 720p fallback. Framing crops the same image for the finder and the H.264 movie. Full, Large format, Wide and Scope change the frame shape. Digital framing cannot increase the sensor size or field of view. The frame menu shows the encoded dimensions. Dropped frames remain possible under load.
 
 Cinematic requests system depth on compatible configurations from iOS 26. People is the fallback using subject segmentation. Both render depth into the movie. Background blur cannot be adjusted in Photos after recording. The depth setting, lens, print, frame and orientation are fixed during a take. Exposure and focus remain accessible. Silent recording is supported. A movie that fails to save stays in app storage for retry.
 
@@ -30,7 +38,7 @@ Before distributing, configure an Apple team, signing and provisioning for the r
 
 ### Physical-device checks before release
 
-1. Test camera denial, Photos add-only denial and microphone denial separately. Verify silent capture and retry. Verify the last clip plays with sound, shares and returns to the finder.
+1. Confirm a normal clip played in Photos has audible speech, then repeat inside LiveContainer. Check meter activity, disconnect a headset, and deny then restore mic permission. Test camera denial, Photos add-only denial and microphone denial separately. Verify silent capture and retry. Verify the last clip plays with sound, shares and returns to the finder.
 2. Record with both cameras at every offered speed and crop in portrait and both landscape orientations. Compare saved framing, focus position, clip duration, audio sync and motion against the finder. Switch modes rapidly and test an interruption and a background transition.
-3. Exercise native depth, People and Off. Check moving hair, dark scenes, a stationary background without people, switching between A and B, and flicker under indoor lights. Test a long take while watching heat, storage, dropped frames and memory.
+3. Check a five-second take at each supported slow speed. Expect about 10, 20 and 40 seconds of playback respectively. Verify audio and motion stay aligned. Exercise native depth, People and Off. Check moving hair, dark scenes, a stationary background without people, switching between A and B, and flicker under indoor lights. Test a long take while watching heat, storage, dropped frames and memory.
 4. Verify RAW pairing, Live motion and return to the previous crop, the optional original, portrait lighting, and available depth in Photos. Test front-camera mirroring, manual controls, VoiceOver, Reduce Motion and the shortest landscape height.

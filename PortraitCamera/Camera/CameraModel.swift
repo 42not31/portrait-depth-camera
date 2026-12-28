@@ -60,7 +60,72 @@ enum SurfaceLook: String, CaseIterable {
     }
 }
 
+// One print pipeline for Photo, Portrait, normal-speed Video and their finders.
+// Each curve has a gentle highlight shoulder and a neutral midpoint for skin.
+enum FilmPrint: String, CaseIterable {
+    case clean = "Clean", daylight = "Daylight", tungsten = "Tungsten"
+    case amber = "Amber", coast = "Coast", silver = "Silver"
+
+    var description: String {
+        switch self {
+        case .clean: return "Keep the original colours."
+        case .daylight: return "Open midtones and warm sunlight."
+        case .tungsten: return "Cool shadows and gentle indoor highlights."
+        case .amber: return "Soft contrast and amber highlights."
+        case .coast: return "Muted greens, cool shadows and soft whites."
+        case .silver: return "Monochrome with deep blacks and fine midtones."
+        }
+    }
+
+    func render(_ input: CIImage, amount: Double) -> CIImage {
+        guard self != .clean, amount > 0 else { return input }
+        let points: [CGFloat]
+        let saturation: Double
+        let gain: SIMD3<Double>
+        let offset: SIMD3<Double>
+        switch self {
+        case .daylight:
+            points = [0.016, 0.262, 0.525, 0.773, 0.979]; saturation = 0.96
+            gain = SIMD3(1.025, 1, 0.965); offset = SIMD3(0.001, 0, 0)
+        case .tungsten:
+            points = [0.024, 0.235, 0.497, 0.765, 0.964]; saturation = 0.89
+            gain = SIMD3(1.01, 1.006, 0.981); offset = SIMD3(0, 0.002, 0.009)
+        case .amber:
+            points = [0.042, 0.268, 0.526, 0.761, 0.956]; saturation = 0.87
+            gain = SIMD3(1.074, 0.996, 0.886); offset = SIMD3(0.003, 0.001, 0.002)
+        case .coast:
+            points = [0.017, 0.232, 0.502, 0.759, 0.966]; saturation = 0.81
+            gain = SIMD3(1.027, 0.991, 0.967); offset = SIMD3(0, 0.009, 0.014)
+        case .silver:
+            points = [0.013, 0.208, 0.518, 0.811, 0.985]; saturation = 0
+            gain = SIMD3(repeating: 1); offset = .zero
+        case .clean: return input
+        }
+        // Interpolate parameters instead of rendering two full images for a mix.
+        let t = min(1, amount)
+        func point(_ index: Int) -> CIVector {
+            let x = CGFloat(index) * 0.25
+            return CIVector(x: x, y: x + (points[index] - x) * CGFloat(t))
+        }
+        let curve = input.applyingFilter("CIToneCurve", parameters: [
+            "inputPoint0": point(0), "inputPoint1": point(1), "inputPoint2": point(2),
+            "inputPoint3": point(3), "inputPoint4": point(4)
+        ]).applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 + (saturation - 1) * t])
+        guard self != .silver else { return curve }
+        let g = SIMD3<Double>(repeating: 1) + (gain - SIMD3<Double>(repeating: 1)) * t
+        let o = offset * t
+        return curve.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: CGFloat(g.x), y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: CGFloat(g.y), z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: CGFloat(g.z), w: 0),
+            "inputBiasVector": CIVector(x: CGFloat(o.x), y: CGFloat(o.y), z: CGFloat(o.z), w: 0)
+        ])
+    }
+}
+
 struct PhotoStyleAdjustment: Equatable {
+    var print: FilmPrint = .clean
+    var density = 1.0
     var cube: ColorCube?
     var mix: Double = 1
     var look: SurfaceLook = .standard
@@ -75,7 +140,7 @@ struct PhotoStyleAdjustment: Equatable {
     static let neutral = PhotoStyleAdjustment()
 
     var isNeutral: Bool {
-        (cube == nil || mix == 0) && (look == .standard || intensity == 0) && grain == 0 && highlights == 0 && vibrance == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
+        (print == .clean || density == 0) && (cube == nil || mix == 0) && (look == .standard || intensity == 0) && grain == 0 && highlights == 0 && vibrance == 0 && abs(tone) < 0.5 && abs(color) < 0.5 && abs(palette - 50) < 0.5
     }
 }
 
@@ -174,7 +239,7 @@ struct CameraTests {
         if !allows(.highlights) { style.highlights = 0 }
         if !allows(.vibrance) { style.vibrance = 0 }
         if !allows(.lut) { style.cube = nil }
-        if !allows(.texture) { style.look = .standard }
+        if !allows(.texture) { style.look = .standard; style.print = .clean }
         if !allows(.grain) { style.grain = 0 }
         return style
     }
@@ -1121,6 +1186,8 @@ final class CameraModel: NSObject, ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             var adjusted = preset.adjustment
+            adjusted.print = self.styleAdjustment.print
+            adjusted.density = self.styleAdjustment.density
             adjusted.cube = self.styleAdjustment.cube
             adjusted.mix = self.styleAdjustment.mix
             adjusted.look = self.styleAdjustment.look
@@ -1689,7 +1756,7 @@ final class CameraModel: NSObject, ObservableObject {
         for light in lights {
             let strength = CGFloat(light.z) * CGFloat(intensity)
             // A narrow blue core inside a much fainter, shorter halo.
-            for (length, thickness, gain) in [(0.36, 0.0028, 1.0), (0.21, 0.011, 0.18)] {
+            for (length, thickness, gain) in [(0.36, 0.0019, 0.78), (0.21, 0.008, 0.16)] {
                 let power = strength * gain
                 let params: [String: Any] = [
                     "inputCenter": CIVector(x: 0, y: 0), "inputRadius0": 0, "inputRadius1": 1000,
@@ -1711,12 +1778,13 @@ final class CameraModel: NSObject, ObservableObject {
     private func lensLook(_ input: CIImage, effect: CinematicLensEffect, strength: Double) -> CIImage {
         let bounds = input.extent
         let size = min(bounds.width, bounds.height)
+        guard strength > 0 else { return input }
         let result: CIImage
         switch effect {
         case .off: return input
         case .prime:
             result = input.clampedToExtent()
-                .applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: max(0.7, size / 1050), kCIInputIntensityKey: 0.64])
+                .applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: max(0.7, size / 1050), kCIInputIntensityKey: 0.39])
                 .cropped(to: bounds)
                 .applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.72, kCIInputRadiusKey: 1.4])
         case .swirl:
@@ -1737,12 +1805,12 @@ final class CameraModel: NSObject, ObservableObject {
             result = glow.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: input])
         case .classic:
             result = input.applyingFilter("CIColorControls", parameters: [
-                kCIInputContrastKey: 1.18, kCIInputSaturationKey: 0.74
-            ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.65, kCIInputRadiusKey: 1.5])
+                kCIInputContrastKey: 1.065, kCIInputSaturationKey: 0.87
+            ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.5, kCIInputRadiusKey: 1.5])
         case .portrait:
             result = input.applyingFilter("CITemperatureAndTint", parameters: [
-                "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 5200, y: 4)
-            ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.05, kCIInputRadiusKey: 1.3])
+                "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: 5820, y: 2)
+            ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.8, kCIInputRadiusKey: 1.3])
         case .dream:
             // Diffuse only highlights and leave texture in the midtones intact.
             let scale = min(1, 512 / max(bounds.width, bounds.height))
@@ -1753,7 +1821,7 @@ final class CameraModel: NSObject, ObservableObject {
             ]).applyingFilter("CIColorClamp").clampedToExtent()
                 .applyingGaussianBlur(sigma: max(1, size * scale / 34))
                 .cropped(to: small.extent)
-                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -1.45])
+                .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -1.88])
                 .transformed(by: CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
             result = bloom.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: input])
         case .anamorphic:
@@ -1763,9 +1831,10 @@ final class CameraModel: NSObject, ObservableObject {
                     "inputRVector": CIVector(x: 1.02, y: 0, z: 0, w: 0),
                     "inputGVector": CIVector(x: 0, y: 0.99, z: 0, w: 0),
                     "inputBVector": CIVector(x: 0, y: 0, z: 0.96, w: 0),
-                    "inputBiasVector": CIVector(x: 0, y: 0.009, z: 0.026, w: 0)
-                ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 1.28, kCIInputRadiusKey: 1.3])
+                    "inputBiasVector": CIVector(x: 0, y: 0.004, z: 0.012, w: 0)
+                ]).applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: 0.87, kCIInputRadiusKey: 1.3])
         }
+        if strength >= 1 { return result.cropped(to: bounds) }
         return input.applyingFilter("CIDissolveTransition", parameters: [
             kCIInputTargetImageKey: result.cropped(to: bounds), kCIInputTimeKey: strength
         ]).cropped(to: bounds)
@@ -1930,8 +1999,9 @@ final class CameraModel: NSObject, ObservableObject {
         case .film:
             output = output.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: 1 + strength * 0.22, kCIInputSaturationKey: 1 - strength * 0.28])
         }
+        output = adjustment.print.render(output, amount: adjustment.density)
         if adjustment.grain > 0, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
-            let amount = CGFloat(adjustment.grain * 0.32)
+            let amount = CGFloat(adjustment.grain * 0.18)
             let row = CIVector(x: amount, y: 0, z: 0, w: 0)
             let bias = 0.5 - amount / 2
             let grain = noise.cropped(to: bounds).applyingFilter("CIColorMatrix", parameters: [

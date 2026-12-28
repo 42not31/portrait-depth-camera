@@ -212,7 +212,7 @@ final class EffectDisplay {
                 }
                 let lights = lightPositions(buffer, state: state, target: drawable.texture)
                 // Only Smooth opts into the cheaper single-pass approximation.
-                if !state.fastShader || state.quality != .smooth || !encode(buffer, state: state, lights: lights,
+                if !state.fastShader || state.quality != .smooth || state.style.print != .clean || !encode(buffer, state: state, lights: lights,
                                                         target: drawable.texture, command: command) {
                     let target = CGRect(x: 0, y: 0, width: drawable.texture.width, height: drawable.texture.height)
                     let source = CIImage(cvPixelBuffer: buffer)

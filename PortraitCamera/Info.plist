@@ -13,13 +13,13 @@
     <key>CFBundleName</key>
     <string>CamPro</string>
     <key>CAMPRO_BUILD_NAME</key>
-    <string>Build 71</string>
+    <string>Build 72</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.0.0</string>
+    <string>3.1.0</string>
     <key>CFBundleVersion</key>
-    <string>71</string>
+    <string>72</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

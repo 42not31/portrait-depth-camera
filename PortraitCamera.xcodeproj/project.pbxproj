@@ -12,6 +12,7 @@
 		A10000010000000000000002 /* CameraModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000002 /* CameraModel.swift */; };
 		A10000010000000000000003 /* CameraPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000003 /* CameraPreview.swift */; };
 		A10000010000000000000031 /* MovieCamera.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000031 /* MovieCamera.swift */; };
+		A10000010000000000000072 /* MovieSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000072 /* MovieSupport.swift */; };
 		A10000010000000000000004 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000004 /* ContentView.swift */; };
 		A10000010000000000000032 /* MovieView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000032 /* MovieView.swift */; };
 		A10000010000000000000005 /* CamProSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000006 /* CamProSettings.swift */; };
@@ -47,6 +48,7 @@
 		A20000010000000000000002 /* CameraModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraModel.swift; sourceTree = "<group>"; };
 		A20000010000000000000003 /* CameraPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraPreview.swift; sourceTree = "<group>"; };
 		A20000010000000000000031 /* MovieCamera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieCamera.swift; sourceTree = "<group>"; };
+		A20000010000000000000072 /* MovieSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieSupport.swift; sourceTree = "<group>"; };
 		A20000010000000000000004 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A20000010000000000000032 /* MovieView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieView.swift; sourceTree = "<group>"; };
 		A20000010000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -135,6 +137,7 @@
                 CE0000000000000000000063 /* Preview.metal */,
 				A20000010000000000000003 /* CameraPreview.swift */,
 				A20000010000000000000031 /* MovieCamera.swift */,
+				A20000010000000000000072 /* MovieSupport.swift */,
 			);
 			path = PortraitCamera/Camera;
 			sourceTree = "<group>";
@@ -250,6 +253,7 @@
                 CF0000000000000000000063 /* Preview.metal in Sources */,
 				A10000010000000000000003 /* CameraPreview.swift in Sources */,
 				A10000010000000000000031 /* MovieCamera.swift in Sources */,
+				A10000010000000000000072 /* MovieSupport.swift in Sources */,
 					A10000010000000000000004 /* ContentView.swift in Sources */,
 					A10000010000000000000032 /* MovieView.swift in Sources */,
 					A10000010000000000000005 /* CamProSettings.swift in Sources */,
@@ -299,7 +303,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 71;
+				CURRENT_PROJECT_VERSION = 72;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;
@@ -321,7 +325,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 71;
+				CURRENT_PROJECT_VERSION = 72;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;

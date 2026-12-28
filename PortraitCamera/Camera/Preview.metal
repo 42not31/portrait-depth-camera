@@ -44,23 +44,23 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
     float r = smoothstep(0.04f, 0.48f, dot(view, view));
     float3 optical = rgb;
     switch (lens) {
-        case 1: optical = (mix(float3(luma), rgb, 0.74f) - 0.5f) * 1.18f + 0.5f - r * 0.08f; break;
-        case 2: optical *= float3(1.09,1,0.88) * (1 - r * 0.17f); break;
+        case 1: optical = (mix(float3(luma), rgb, 0.87f) - 0.5f) * 1.065f + 0.5f - r * 0.065f; break;
+        case 2: optical *= float3(1.05,1,0.94) * (1 - r * 0.13f); break;
         case 3: {
             float3 cool = mix(float3(luma), rgb, 0.86f);
-            optical = sqrt(cool * cool * float3(1.02,0.99,0.96) + float3(0,0.009,0.026)) * (1 - r * 0.19f);
+            optical = sqrt(cool * cool * float3(1.02,0.99,0.96) + float3(0,0.004,0.012)) * (1 - r * 0.13f);
             for (int i = 4; i < 6; ++i) {
                 if (args[i].z <= 0) continue;
                 float2 delta = (view + 0.5f - args[i].xy) * dst;
-                float core = saturate(1.0f - length(delta / float2(dst.x * 0.36f, max(1.5f, dst.x * 0.0028f))));
-                float halo = saturate(1.0f - length(delta / (dst.x * float2(0.21, 0.011))));
-                float3 streak = float3(0.035,0.25,0.92) * args[i].z * (core + 0.18f * halo);
+                float core = saturate(1.0f - length(delta / float2(dst.x * 0.36f, max(1.0f, dst.x * 0.0019f))));
+                float halo = saturate(1.0f - length(delta / (dst.x * float2(0.21, 0.008))));
+                float3 streak = float3(0.035,0.25,0.92) * args[i].z * (0.78f * core + 0.16f * halo);
                 optical = sqrt(saturate(optical * optical + streak * (1 - optical * optical)));
             }
             break;
         }
-        case 4: optical += max(nearby - 0.32f, 0.0f) * 0.5f; break;
-        case 5: optical += (rgb - nearby) * 0.64f - r * 0.09f; break;
+        case 4: optical += max(nearby - 0.32f, 0.0f) * 0.36f; break;
+        case 5: optical += (rgb - nearby) * 0.39f - r * 0.09f; break;
         case 6: optical += float3(0.23,0.14,0.09) * smoothstep(0.64f,1.0f,nearby.g); break;
         case 7: optical = mix(float3(luma), rgb, 0.82f) * (1 - r * 0.35f); break;
     }
@@ -88,7 +88,7 @@ kernel void cameraPreview(texture2d<float> y [[texture(0)]],
         rgb = (mix(rgb,float3(dot(rgb,weights)),amount * 0.28f) - 0.5f) * (1 + amount * 0.22f) + 0.5f;
     if (args[2].z > 0) {
         float noise = fract(52.982f * fract(dot(float2(gid), float2(0.06711,0.00584)))) - 0.5f;
-        rgb += noise * args[2].z * 0.14f * (1 - abs(2 * luma - 1));
+        rgb += noise * args[2].z * 0.085f * (1 - abs(2 * luma - 1));
     }
     if (args[3].y > 0) {
         float2 stepUV = span / dst;

@@ -94,8 +94,11 @@ struct SettingsView: View {
                     }
                     DisclosureGroup("Video") {
                         Text("Tap the frame and speed control to choose a crop and frame rate. The finder and recording use the same pixels.")
-                        Text("Cinematic uses system depth when available. People uses subject separation for people only. Both effects are rendered into the saved clip.")
-                        Text("Choose focus marks from the Video options menu, then tap two positions. Switch between A and B during a take. Tap the play button to review or share before leaving Video.")
+                        Text("Choose 60 fps for smooth video. Slow motion records a clean full frame at 60, 120 or 240 fps when available, then slows picture and sound to 30 fps playback.")
+                        Text("The microphone meter confirms input. If there is no signal, tap the mic to reconnect. In LiveContainer, check Settings → Privacy & Security → Microphone for the host app.")
+                        Text("At 30 fps or below, Cinematic uses system depth when available. People uses subject separation for people only. Both effects are rendered into the saved clip.")
+                        Text("Tap to focus. Hold to set a distance on supported cameras. Double-tap to track in Cinematic. Turn on focus marks and tap two positions, then switch between A and B during a take.")
+                        Text("Tap play to review or share the last take before leaving Video.")
                     }
                 }
                 Section("About") {
