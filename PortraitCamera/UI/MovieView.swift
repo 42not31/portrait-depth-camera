@@ -4,32 +4,7 @@ import Photos
 import AVKit
 
 private enum MovieTool: String, CaseIterable {
-    case lens = "Lens", print = "Film", light = "Light"
-}
-
-private struct TakeReview: View {
-    let url: URL
-    @State private var player: AVPlayer?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            VideoPlayer(player: player)
-                .background(Color.black.ignoresSafeArea())
-                .navigationTitle("Last take").navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Done") { dismiss() }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                    }
-                }
-        }
-        .preferredColorScheme(.dark).tint(.white)
-        .onAppear { player = AVPlayer(url: url); player?.play() }
-        .onDisappear { player?.pause(); player = nil }
-    }
+    case lens = "Lens", print = "Film", focus = "Focus", light = "Light"
 }
 
 private struct MovieSurface: UIViewRepresentable {
@@ -67,11 +42,10 @@ private struct MicrophoneLevel: View {
     }
 }
 
-struct MovieView<PickerBar: View, Gallery: View>: View {
+struct MovieView<PickerBar: View>: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var movie: MovieCamera
     let picker: PickerBar
-    let gallery: Gallery
     @AppStorage("videoNativeDepth") private var useNative = true
     @AppStorage("videoFrame") private var frame: FilmFrame = .full
     @AppStorage("videoRate") private var rate = 60
@@ -101,11 +75,10 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     @State private var authorizing = false
     @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
 
-    init(camera: CameraModel, movie: MovieCamera, picker: PickerBar, gallery: Gallery) {
+    init(camera: CameraModel, movie: MovieCamera, picker: PickerBar) {
         self.camera = camera
         self.movie = movie
         self.picker = picker
-        self.gallery = gallery
         _front = State(initialValue: camera.isUsingFrontCamera)
         var selected = FilmLook()
         if camera.cinematicLensEffect != .off && camera.cinematicLensEffect != .swirl {
@@ -211,14 +184,14 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         .sheet(isPresented: $reviewing, onDismiss: {
             if scene == .active { open() } else { suspended = true }
         }) {
-            if let url = movie.lastClip { TakeReview(url: url) }
+            CamProGallery(lastClip: movie.lastClip)
         }
         .onChange(of: look) { _, value in movie.setLook(value) }
         .onChange(of: movie.phase) { _, phase in
             if phase == .ready || phase == .unavailable { releaseBackgroundTime() }
             if phase == .ready { slow = movie.slowFactor > 1 }
             if phase == .saving || phase == .opening { panel = false }
-            if phase == .opening { bias = 0; resetPoints() }
+            if phase == .opening { bias = 0; resetPoints(); marksOn = false; tool = .lens }
         }
         .onChange(of: scene) { _, value in
             guard !reviewing else { return }
@@ -284,6 +257,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                             }
                         }.stroke(.white.opacity(0.42), lineWidth: 0.65).allowsHitTesting(false)
                     }
+                    SubjectReticle(readout: movie.readout)
                     if let target {
                         Image(systemName: trackRequested ? "scope" : "viewfinder").font(.system(size: 50, weight: .light))
                             .shadow(radius: 4)
@@ -307,7 +281,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
     }
 
     private func aim(_ point: CGPoint, track: Bool, fixed: Bool = false) {
-        trackRequested = track && movie.aperture > 0
+        trackRequested = track && movie.fps <= 60 && !fixed
         movie.focus(point, track: track, fixed: fixed)
         let id = UUID()
         focusID = id
@@ -345,16 +319,16 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         .sensoryFeedback(.selection, trigger: currentMark) { _, next in next != nil && !recording }
     }
 
-    @ViewBuilder private var recent: some View {
-        if movie.lastClip != nil {
-            Button {
-                movie.prepareReview()
-                reviewing = true
-            } label: {
-                Image(systemName: "play.fill").frame(width: 46, height: 46).camProGlass(Circle())
-            }.disabled(!ready && movie.phase != .unavailable)
-                .accessibilityLabel("Play and share last take")
-        } else { gallery }
+    private var recent: some View {
+        Button {
+            panel = false
+            movie.prepareReview()
+            reviewing = true
+        } label: {
+            Image(systemName: movie.lastClip == nil ? "photo.on.rectangle" : "play.rectangle")
+                .font(.title3).frame(width: 46, height: 46).camProGlass(Circle())
+        }.disabled(!ready && movie.phase != .unavailable)
+            .accessibilityLabel("Gallery and editor")
     }
 
     private var flip: some View {
@@ -472,12 +446,23 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                             movie.resumeFocus()
                         }
                     }
-                    Toggle("Focus marks A and B", isOn: Binding(get: { marksOn }, set: {
+                    if movie.canPull {
+                        Button("Pull focus", systemImage: "camera.macro") {
+                            tool = .focus
+                            panel = true
+                            marksOn = false
+                            resetPoints()
+                        }
+                    }
+                    Toggle("Tap marks A and B", isOn: Binding(get: { marksOn }, set: {
                         marksOn = $0
                         if !$0 { movie.resumeFocus() }
                         panel = false
                         resetPoints()
                     })).disabled(!movie.canSetFocus)
+                    if movie.canLockExposure {
+                        Toggle("Lock exposure", isOn: Binding(get: { movie.exposureLocked }, set: movie.lockExposure))
+                    }
                     Toggle("Lock white balance", isOn: Binding(get: { movie.balanceLocked }, set: movie.lockBalance))
                         .disabled(!movie.canLockBalance)
                     Toggle("Grid", isOn: $grid)
@@ -488,6 +473,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                         bias = 0
                         movie.expose(0)
                         if movie.balanceLocked { movie.lockBalance(false) }
+                        if movie.exposureLocked { movie.lockExposure(false) }
                     }
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44).camProGlass(Circle())
@@ -524,7 +510,10 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         if movie.microphone == .unavailable || movie.microphone == .noSignal {
             return recording ? "No microphone signal" : "No audio input · Tap mic to retry"
         }
+        if movie.tracking { return "Tracking · Tap to stop" }
+        if movie.trackLost { return "Tracking lost · Double-tap to follow again" }
         if movie.focusFixed { return "Focus held · Tap to release" }
+        if movie.exposureLocked { return "Exposure locked" }
         if movie.slowFactor > 1 && !recording { return "Slow motion · Full frame, no effects" }
         if !recording && ready && rate != movie.fps && !movie.rates.isEmpty && !movie.rates.contains(rate) {
             return "\(movie.fps) fps on this camera"
@@ -539,7 +528,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
         let layout = landscape ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
             Button {
-                if recording || movie.slowFactor > 1 { tool = .light }
+                if !panel && (recording || movie.slowFactor > 1) { tool = .light }
                 panel.toggle()
             } label: {
                 VStack(spacing: 3) {
@@ -578,6 +567,18 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
             } message: { Text(movie.microphone.explanation) }
             .accessibilityLabel(movie.phase == .unavailable ? "Retry video" : (recording ? "Stop recording" : "Record video"))
             if !landscape { Spacer(minLength: 0) }
+            if recording && movie.canPull {
+                Button {
+                    let hide = panel && tool == .focus
+                    tool = .focus
+                    panel = !hide
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: "viewfinder")
+                        Text("Focus").font(.caption2.bold())
+                    }.frame(width: 74, height: 46).camProGlass(Capsule())
+                }.accessibilityLabel("Focus controls")
+            } else {
             Menu {
                 if movie.fps > 30 {
                     Text("Depth is available at 30 fps or below.")
@@ -614,20 +615,41 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                         .font(.caption2.bold())
                 }.frame(width: 74, height: 46).camProGlass(Capsule())
             }.disabled(!movie.allowsDepth || (!ready && movie.phase != .unavailable)).opacity(recording ? 0 : 1)
+            }
+        }
+    }
+
+    private var availableTools: [MovieTool] {
+        MovieTool.allCases.filter { tool in
+            switch tool {
+            case .lens, .print: return movie.slowFactor == 1
+            case .light: return true
+            case .focus: return movie.canPull
+            }
         }
     }
 
     private var tools: some View {
         VStack(spacing: 6) {
-            if !recording && movie.slowFactor == 1 {
+            if !recording && (movie.slowFactor == 1 || movie.canPull) {
                 Picker("Movie tools", selection: $tool) {
-                    ForEach(MovieTool.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    ForEach(availableTools, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
             }
-            if tool == .light || recording || movie.slowFactor > 1 {
+            if tool == .focus && movie.canPull {
+                PullControls(camera: movie, readout: movie.readout)
+            } else if tool == .light || recording || movie.slowFactor > 1 {
                 HStack {
                     Text(String(format: "%+.1f EV", bias)).monospacedDigit()
                     Spacer()
+                    if movie.canLockExposure {
+                        Button {
+                            movie.lockExposure(!movie.exposureLocked)
+                        } label: {
+                            Label("AE", systemImage: movie.exposureLocked ? "lock.fill" : "lock.open")
+                                .frame(minWidth: 50, minHeight: 44)
+                        }.accessibilityLabel(movie.exposureLocked ? "Unlock exposure" : "Lock exposure")
+                    }
                     if movie.canLockBalance {
                         Button {
                             movie.lockBalance(!movie.balanceLocked)
@@ -636,13 +658,17 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                                 .padding(.horizontal, 10).frame(height: 44)
                         }.accessibilityLabel(movie.balanceLocked ? "Unlock white balance" : "Lock white balance")
                     }
-                    Button("Reset") { bias = 0; movie.expose(0) }.frame(minHeight: 44)
+                    Button("Reset") {
+                        if movie.exposureLocked { movie.lockExposure(false) }
+                        bias = 0; movie.expose(0)
+                    }.frame(minHeight: 44)
                 }.font(.subheadline.weight(.semibold))
                 if movie.biasRange.lowerBound < movie.biasRange.upperBound {
                     CameraDial(value: Binding(get: { bias }, set: {
                         bias = ($0 * 10).rounded() / 10
                         movie.expose(bias)
-                    }), limits: movie.biasRange, label: "Exposure", start: "sun.min", end: "sun.max")
+                    }), limits: movie.biasRange, label: "Exposure", start: "sun.min", end: "sun.max", haptics: !recording)
+                        .disabled(movie.exposureLocked).opacity(movie.exposureLocked ? 0.5 : 1)
                 }
             } else if tool == .lens {
                 ScrollViewReader { reader in
@@ -673,7 +699,7 @@ struct MovieView<PickerBar: View, Gallery: View>: View {
                 }
                 if !landscape && camera.tests.allows(.tapFocus) && (movie.portraitEffect || movie.canSetFocus) {
                     Text(movie.portraitEffect ? "Tap a person for background blur. Tap elsewhere to keep detail." :
-                        (movie.aperture > 0 ? "Hold for fixed focus. Double-tap to track." : "Tap to focus. Hold to keep the distance."))
+                        (movie.fps <= 60 ? "Tap to focus. Hold to lock. Double-tap to track." : "Tap to focus. Hold to keep the distance."))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else {

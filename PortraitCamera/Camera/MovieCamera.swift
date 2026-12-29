@@ -139,6 +139,17 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private var restoreSmoothFocus: Bool?
     private var focusPoint: CGPoint?
     private var pendingMessage: String?
+    let readout = FocusReadout()
+    @Published private(set) var canPull = false
+    @Published private(set) var tracking = false
+    @Published private(set) var trackLost = false
+    @Published private(set) var canLockExposure = false
+    @Published private(set) var exposureLocked = false
+    private var heldExposure = false
+    private var focusTicket = 0
+    private lazy var follower = SubjectFollower(owner: queue)
+    private var lastTrackedPoint: CGPoint?
+    private var lastFocusUpdate = -Double.infinity
     private var route = Route.cinematic
     private var generation = 0
     private var lastFrameTime = 0.0
@@ -276,6 +287,12 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func close() {
         generation += 1
+        cancelPull(clear: true)
+        DispatchQueue.main.async {
+            self.readout.reset()
+            self.exposureLocked = false
+            self.canPull = false
+        }
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
         output?.setSampleBufferDelegate(nil, queue: nil)
@@ -290,6 +307,9 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 if !cinematicActive && d.isFocusModeSupported(.continuousAutoFocus) {
                     if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
                     d.focusMode = .continuousAutoFocus
+                }
+                if heldExposure && !cinematicActive && d.isExposureModeSupported(.continuousAutoExposure) {
+                    d.exposureMode = .continuousAutoExposure
                 }
                 if let mode = restoreBalance, lockedBalance, d.isWhiteBalanceModeSupported(mode) {
                     d.whiteBalanceMode = mode
@@ -307,6 +327,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             for item in session.inputs { session.removeInput(item) }
             session.commitConfiguration()
         }
+        heldExposure = false
         audio.close()
         restoreSmoothFocus = nil
         session = nil
@@ -318,6 +339,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     private func resetFrames() {
+        endTracking()
         matte.invalidate()
         lastFrameTime = CACurrentMediaTime()
         pool = nil
@@ -490,6 +512,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 device.unlockForConfiguration()
             }
             let balance = device.isWhiteBalanceModeSupported(.locked) && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance)
+            let canRack = supportsPull(device)
+            let ae = !cinematicActive && device.isExposureModeSupported(.locked) && device.isExposureModeSupported(.continuousAutoExposure)
             let focus = device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)
             let minBias = min(0, max(-2, Double(device.minExposureTargetBias)))
             let maxBias = max(0, min(2, Double(device.maxExposureTargetBias)))
@@ -532,6 +556,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 self.focusFixed = false
                 if let notice { self.message = notice }
                 self.fps = actualRate
+                self.canPull = canRack
+                self.canLockExposure = ae
                 self.canLockBalance = balance
                 self.balanceLocked = false
                 self.canSetFocus = (actual > 0 || focus) && self.options.allows(.tapFocus)
@@ -692,6 +718,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         orientation = pendingOrientation
         output?.connection(with: .video)?.videoOrientation = orientation
         resetFrames()
+        cancelPull(clear: true)
         if let device = input?.device, !cinematicActive,
            device.isFocusModeSupported(.continuousAutoFocus), (try? device.lockForConfiguration()) != nil {
             if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
@@ -709,6 +736,82 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    private func endTracking() {
+        follower.stop()
+        lastTrackedPoint = nil
+        DispatchQueue.main.async {
+            self.readout.target = nil
+            self.tracking = false
+            self.trackLost = false
+        }
+    }
+
+    private func cancelPull(clear: Bool) {
+        focusTicket &+= 1
+        DispatchQueue.main.async {
+            self.readout.pulling = false
+            if clear { self.readout.lens = nil }
+        }
+    }
+
+    private func supportsPull(_ d: AVCaptureDevice) -> Bool {
+        !cinematicActive && d.isLockingFocusWithCustomLensPositionSupported &&
+            d.isFocusModeSupported(.locked) && d.isFocusModeSupported(.continuousAutoFocus) &&
+            d.isFocusPointOfInterestSupported && options.allows(.tapFocus)
+    }
+
+    func holdDistance() {
+        queue.async {
+            guard let device = self.input?.device, self.supportsPull(device) else { return }
+            self.beginPull(to: device.lensPosition, seconds: 0, on: device)
+        }
+    }
+
+    func pull(to value: Float, seconds: Double) {
+        queue.async {
+            guard let device = self.input?.device, self.supportsPull(device), value.isFinite else { return }
+            self.beginPull(to: min(1, max(0, value)), seconds: min(5, max(0, seconds)), on: device)
+        }
+    }
+
+    private func beginPull(to value: Float, seconds: Double, on device: AVCaptureDevice) {
+        if follower.active { endTracking() }
+        focusTicket &+= 1
+        let ticket = focusTicket
+        let start = device.lensPosition
+        let time = CACurrentMediaTime()
+        guard start.isFinite, value.isFinite else { return }
+        driveLens(device, from: start, to: value, duration: seconds, began: time, ticket: ticket)
+    }
+
+    // Sample a smoothstep ramp against elapsed time, without queuing all future
+    // motor commands. Changing direction, tapping AF or switching cameras cancels it.
+    private func driveLens(_ device: AVCaptureDevice, from: Float, to: Float,
+                           duration: Double, began: Double, ticket: Int) {
+        guard ticket == focusTicket, active, input?.device === device, supportsPull(device) else { return }
+        let t = duration > 0 ? Float(min(1, max(0, (CACurrentMediaTime() - began) / duration))) : 1
+        let pos = min(1, max(0, from + (to - from) * (t * t * (3 - 2 * t))))
+        do {
+            try device.lockForConfiguration()
+            device.setFocusModeLocked(lensPosition: pos, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            cancelPull(clear: true)
+            DispatchQueue.main.async { self.message = "Lens busy. Try focus again." }
+            return
+        }
+        DispatchQueue.main.async {
+            if !self.focusFixed { self.focusFixed = true }
+            self.readout.lens = pos
+            if self.readout.pulling != (t < 1) { self.readout.pulling = t < 1 }
+        }
+        guard t < 1 else { return }
+        queue.asyncAfter(deadline: .now() + 1.0/30) { [weak self, weak device] in
+            guard let self, let device else { return }
+            self.driveLens(device, from: from, to: to, duration: duration, began: began, ticket: ticket)
+        }
+    }
+
     func resumeFocus() {
         focus(CGPoint(x: 0.5, y: 0.5), track: false, fixed: false)
         queue.async {
@@ -719,36 +822,80 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func focus(_ point: CGPoint, track: Bool, fixed: Bool) {
         queue.async {
-            guard self.options.allows(.tapFocus), let device = self.input?.device,
-                  let output = self.output, self.outputSize != .zero else { return }
-            // A fixed-focus selfie camera can still choose whether to blur the
-            // background. Avoid promising an optical focus lock on that camera.
+            guard self.options.allows(.tapFocus), self.outputSize != .zero else { return }
+            self.cancelPull(clear: true)
+            self.endTracking()
             if self.personDepth {
                 self.focusPoint = point
                 self.matte.invalidate()
             }
-            guard self.cinematicActive ||
-                    (device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)) else { return }
-            let native = self.sourceSize
-            let x = (native.width - self.outputSize.width) / 2 + self.outputSize.width * point.x
-            let y = (native.height - self.outputSize.height) / 2 + self.outputSize.height * point.y
-            let sensor = output.metadataOutputRectConverted(fromOutputRect: CGRect(x: x, y: y, width: 1, height: 1))
-            let target = CGPoint(x: min(1, max(0, sensor.midX)), y: min(1, max(0, sensor.midY)))
-            guard target.x.isFinite, target.y.isFinite, (try? device.lockForConfiguration()) != nil else { return }
-            defer { device.unlockForConfiguration() }
-            if #available(iOS 26.0, *), self.input?.isCinematicVideoCaptureEnabled == true {
-                if fixed {
-                    device.setCinematicVideoFixedFocus(at: target, focusMode: .strong)
-                } else {
-                    device.setCinematicVideoTrackingFocus(at: target, focusMode: track ? .strong : .weak)
-                }
-                DispatchQueue.main.async { self.focusFixed = fixed }
-            } else {
-                let hold = (fixed || track) && device.isFocusModeSupported(.autoFocus)
-                device.focusPointOfInterest = target
-                device.focusMode = hold ? .autoFocus : .continuousAutoFocus
-                DispatchQueue.main.async { self.focusFixed = hold }
+            let follow = track && !fixed && self.captureRate <= 60
+            if self.setTarget(point, strong: follow, fixed: fixed), follow && !self.cinematicActive {
+                self.follower.begin(point)
+                self.lastTrackedPoint = point
+                self.lastFocusUpdate = CACurrentMediaTime()
+                DispatchQueue.main.async { self.tracking = true }
             }
+        }
+    }
+
+    @discardableResult
+    private func setTarget(_ point: CGPoint, strong: Bool, fixed: Bool) -> Bool {
+        guard let device = input?.device, let output, outputSize != .zero,
+              cinematicActive || (device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus))
+        else { return false }
+        let x = (sourceSize.width - outputSize.width) / 2 + outputSize.width * point.x
+        let y = (sourceSize.height - outputSize.height) / 2 + outputSize.height * point.y
+        let sensor = output.metadataOutputRectConverted(fromOutputRect: CGRect(x: x, y: y, width: 1, height: 1))
+        guard sensor.midX.isFinite, sensor.midY.isFinite, (try? device.lockForConfiguration()) != nil else { return false }
+        defer { device.unlockForConfiguration() }
+        let target = CGPoint(x: min(1, max(0, sensor.midX)), y: min(1, max(0, sensor.midY)))
+        if #available(iOS 26.0, *), cinematicActive {
+            if fixed { device.setCinematicVideoFixedFocus(at: target, focusMode: .strong) }
+            else { device.setCinematicVideoTrackingFocus(at: target, focusMode: strong ? .strong : .weak) }
+            DispatchQueue.main.async { self.focusFixed = fixed }
+        } else {
+            let hold = fixed && device.isFocusModeSupported(.autoFocus)
+            device.focusPointOfInterest = target
+            device.focusMode = hold ? .autoFocus : .continuousAutoFocus
+            DispatchQueue.main.async { if self.focusFixed != hold { self.focusFixed = hold } }
+        }
+        return true
+    }
+
+    private func follow(_ box: CGRect?) {
+        guard let box else {
+            focusPoint = nil
+            matte.invalidate()
+            setTarget(CGPoint(x: 0.5, y: 0.5), strong: false, fixed: false)
+            DispatchQueue.main.async {
+                self.readout.target = nil
+                self.tracking = false
+                self.trackLost = true
+            }
+            return
+        }
+        DispatchQueue.main.async { self.readout.target = box }
+        let point = CGPoint(x: box.midX, y: box.midY)
+        if personDepth { focusPoint = point }
+        let now = CACurrentMediaTime()
+        guard now - lastFocusUpdate > 0.16, input?.device.isAdjustingFocus != true else { return }
+        if let old = lastTrackedPoint, hypot(old.x - point.x, old.y - point.y) < 0.035 { return }
+        if setTarget(point, strong: false, fixed: false) {
+            lastTrackedPoint = point
+            lastFocusUpdate = now
+        }
+    }
+
+    func lockExposure(_ lock: Bool) {
+        queue.async {
+            let mode: AVCaptureDevice.ExposureMode = lock ? .locked : .continuousAutoExposure
+            guard !self.cinematicActive, let d = self.input?.device,
+                  d.isExposureModeSupported(mode), (try? d.lockForConfiguration()) != nil else { return }
+            d.exposureMode = mode
+            d.unlockForConfiguration()
+            self.heldExposure = lock
+            DispatchQueue.main.async { self.exposureLocked = lock }
         }
     }
 
@@ -793,6 +940,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let show = renderer.isReadyForMoreMediaData && time.seconds - lastDisplay >= 0.95 / displayRate
         guard show || take != nil else { return }
         outputSize = size
+        if follower.active {
+            let crop = CGRect(x: (w - width)/2, y: (h - height)/2, width: width, height: height)
+            follower.update(source, crop: crop) { [weak self] box in self?.follow(box) }
+        }
         let passthrough = factor > 1 || (width == w && height == h && !personDepth &&
             (look.lens == .off || !allowsLens || look.strength == 0) &&
             (!look.style || style.isNeutral) && (look.print == .clean || look.density == 0 || !allowsFilm))
@@ -994,7 +1145,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         DispatchQueue.main.async { self.phase = .saving }
         guard film.first != nil, film.writer.status == .writing else {
             if film.writer.status == .writing { film.writer.cancelWriting() }
-            try? FileManager.default.removeItem(at: film.url)
+            if film.frames == 0 { try? FileManager.default.removeItem(at: film.url) }
             completed(film.writer.error?.localizedDescription ?? FilmError.encoder.localizedDescription)
             return
         }
@@ -1008,6 +1159,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         film.writer.finishWriting {
             self.queue.async {
                 guard film.writer.status == .completed else {
+                    if film.frames == 0 { try? FileManager.default.removeItem(at: film.url) }
                     self.completed(film.writer.error?.localizedDescription ?? FilmError.encoder.localizedDescription)
                     return
                 }
@@ -1055,7 +1207,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func pendingMovie() -> URL? {
         let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-        return files?.first { $0.pathExtension == "mov" && $0 != take?.url }
+        return files?.filter { $0.pathExtension == "mov" && $0 != take?.url }.sorted { $0.lastPathComponent < $1.lastPathComponent }.first
     }
 
     func retry() {
@@ -1064,15 +1216,31 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         queue.async {
             guard let url = self.pendingMovie() else { self.completed("No pending clips."); return }
             self.saving = true
-            self.save(url, note: nil)
+            // Broken files must never block retrying later recordings.
+            Task { [self] in
+                let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video)
+                resumeSave(url, playable: tracks?.isEmpty == false)
+            }
+        }
+    }
+
+    private func resumeSave(_ url: URL, playable: Bool) {
+        queue.async {
+            if playable { self.save(url, note: nil); return }
+            let other = url.deletingPathExtension().appendingPathExtension("incomplete")
+            try? FileManager.default.moveItem(at: url, to: other)
+            self.completed("Clip incomplete. File retained in CamPro.")
         }
     }
 
     private func save(_ url: URL, note: String?) {
+        var identifier: String?
         PHPhotoLibrary.shared().performChanges({
             let request = PHAssetCreationRequest.forAsset()
+            identifier = request.placeholderForCreatedAsset?.localIdentifier
             request.addResource(with: .video, fileURL: url, options: nil)
         }) { success, error in
+            if success, let identifier { ShotIndex.add(identifier) }
             self.queue.async {
                 if success {
                     // Move, never copy, the last take for instant playback and sharing.

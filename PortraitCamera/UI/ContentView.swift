@@ -12,6 +12,7 @@ struct ContentView: View {
     @State private var focusPoint: CGPoint?
     @State private var focusAnimationID = UUID()
     @State private var showSettings = false
+    @State private var galleryOpen = false
     @State private var film: MovieCamera?
     private var showMovie: Bool { film != nil }
     @State private var isMenuOpen = false
@@ -177,7 +178,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             if let film {
-                MovieView(camera: camera, movie: film, picker: modePicker, gallery: latestPhotoButton)
+                MovieView(camera: camera, movie: film, picker: modePicker)
             } else {
                 stillCamera
             }
@@ -193,7 +194,7 @@ struct ContentView: View {
         .overlay {
             if camera.permissionDenied {
                 permissionCard
-            } else if (camera.isConfigured || camera.statusMessage == "Camera setup failed") && !camera.isRunning && !showSettings && !showMovie && scenePhase == .active {
+            } else if (camera.isConfigured || camera.statusMessage == "Camera setup failed") && !camera.isRunning && !showSettings && !galleryOpen && !showMovie && scenePhase == .active {
                 Button { camera.start() } label: {
                     Label("Resume camera", systemImage: "arrow.clockwise").padding()
                 }.camProGlass(Capsule())
@@ -227,7 +228,7 @@ struct ContentView: View {
                 camera.comparing = false
                 loupe = false
                 focusPoint = nil
-            } else if !showSettings && !showMovie && !camera.isRunning {
+            } else if !showSettings && !galleryOpen && !showMovie && !camera.isRunning {
                 camera.start()
             }
         }
@@ -271,6 +272,12 @@ struct ContentView: View {
             cancelTimer()
             UIApplication.shared.isIdleTimerDisabled = false
             camera.stop()
+        }
+        .sheet(isPresented: $galleryOpen, onDismiss: {
+            camera.settingsVisible = showSettings
+            if scenePhase == .active && !showSettings && !showMovie { camera.start() }
+        }) {
+            CamProGallery()
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(camera: camera, settings: settings)
@@ -668,7 +675,13 @@ struct ContentView: View {
     }
 
     private var latestPhotoButton: some View {
-        Button(action: camera.openLatestPhotoInPhotos) {
+        Button {
+            cancelTimer()
+            dismissMenu()
+            camera.settingsVisible = true
+            camera.stop()
+            galleryOpen = true
+        } label: {
             Group {
                 if let image = camera.latestPhotoImage {
                     Image(uiImage: image)
@@ -687,11 +700,10 @@ struct ContentView: View {
             .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
         }
         .buttonStyle(CameraPressStyle())
-        .disabled(camera.latestPhotoAssetIdentifier == nil && !showMovie)
-        .opacity(camera.latestPhotoAssetIdentifier == nil && !showMovie ? 0.55 : 1)
+        .disabled(camera.isCapturing || camera.configuring)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: camera.successfulCaptureID)
-        .accessibilityLabel("Open Photos")
-        .accessibilityHint("Touch and hold to review the saved shot.")
+        .accessibilityLabel("Gallery and editor")
+        .accessibilityHint("Touch and hold for Photos or a quick preview.")
         .contextMenu {
             Button(action: camera.openLatestPhotoInPhotos) {
                 Label("Open Photos", systemImage: "photo.on.rectangle")
@@ -1094,7 +1106,7 @@ struct ContentView: View {
     private var modePicker: some View {
         HStack(spacing: 0) {
             stripButton("Video", selected: showMovie) {
-                guard !showMovie, camera.isRunning, !camera.saveQueueFull else { return }
+                guard !showMovie, camera.isRunning, !camera.isCapturing, !camera.configuring, !camera.saveQueueFull else { return }
                 cancelTimer()
                 dismissMenu()
                 camera.movieVisible = true
@@ -1805,6 +1817,7 @@ struct CameraDial: View {
     let label: String
     let start: String
     let end: String
+    var haptics = true
 
     private var span: Double { max(0.000001, limits.upperBound - limits.lowerBound) }
     private var fraction: Double { min(1, max(0, (value - limits.lowerBound) / span)) }
@@ -1839,7 +1852,7 @@ struct CameraDial: View {
         .padding(.horizontal, 12)
         .background(.white.opacity(0.075), in: Capsule())
         .accessibilityElement(children: .ignore)
-        .sensoryFeedback(.selection, trigger: Int(fraction * 10))
+        .sensoryFeedback(.selection, trigger: Int(fraction * 10)) { _, _ in haptics }
         .accessibilityLabel(label)
         .accessibilityValue(String(format: "%.2f", value))
         .accessibilityAdjustableAction { direction in

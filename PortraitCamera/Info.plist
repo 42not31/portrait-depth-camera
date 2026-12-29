@@ -13,19 +13,21 @@
     <key>CFBundleName</key>
     <string>CamPro</string>
     <key>CAMPRO_BUILD_NAME</key>
-    <string>Build 72</string>
+    <string>Build 73</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>3.1.0</string>
+    <string>3.2.0</string>
     <key>CFBundleVersion</key>
-    <string>72</string>
+    <string>73</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Record sound with your CamPro videos. You can also shoot silently.</string>
     <key>NSCameraUsageDescription</key>
     <string>Capture photos, portraits and cinematic movies.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Browse and edit the photos and videos you choose. CamPro saves edits as separate copies.</string>
     <key>NSPhotoLibraryAddUsageDescription</key>
     <string>Save your photos and videos to Apple Photos.</string>
     <key>UILaunchScreen</key>

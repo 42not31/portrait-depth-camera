@@ -1,8 +1,17 @@
-# CamPro 3.1
+# CamPro 3.2
 
 A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinder. Main test device is iPhone 13. The deployment target is iOS 17. Camera capabilities are checked at runtime.
 
-## Build 72
+## Build 73
+
+- **Pull focus.** Choose Video → 60 fps on the rear wide camera, then Looks → Focus. Hold the current distance and adjust the dial. Set A, repeat for B, and choose a duration from 0.6 to 5 seconds. Tap A or B to move the lens. The Focus button stays available during recording. The control uses device lens positions, so the scale is relative. Rates depend on motor response. Auto resumes autofocus. Switching cameras or starting a new session resets the marks.
+- **Follow a subject.** Double-tap a distinct object at 60 fps or below on a focusing camera. Regular video follows the subject with Vision. A moving white frame shows where CamPro is looking. Tap once for ordinary autofocus. Cinematic uses system tracking. On fixed-focus cameras the optical controls are hidden. The separate tap marks in the menu are positions on the frame.
+- **Lock the light.** Under Light, use AE to hold exposure and WB to hold colour where available. Release AE to change exposure compensation. Watch for the microphone bars before a take.
+- **Gallery.** Open the lower-left button in any mode. Viewing the grid is optional. Grant selected or full Photos access when prompted. CamPro remembers up to 3,000 local asset IDs from this version forward. Choose Recents to find older images or clips. The grid loads small thumbnails and fetches cloud originals on selection. Video also offers the latest local take without library browsing access.
+- **Edit.** Pick a shot and tap Edit. Film, exposure, contrast, highlights, colour and warmth are shared. Rotate or centre-crop photos and hold to compare. For video, set In and Out, play the selection, and optionally remove audio. Save copy writes a new JPEG or MOV. The original retains its data. Live motion, RAW, depth and editable style metadata stay with the source. Copies are flattened, and exports may change codec or colour range.
+- **Stills.** Balanced portrait blur, cleaner foreground edges, preference for tapped depth, less denoising on highlights and stronger protection against late eye-focus events.
+
+## Video speeds and audio
 
 - **Speed** — Open the frame and speed menu. Video offers 24, 25, 30, 50 and 60 fps where supported. Selecting a speed changes the camera format. The active frame rate appears in the finder. A saved preference takes priority over the 60 fps default.
 - **Slow motion** — Choose 2× at 60 fps, 4× at 120 fps or 8× at 240 fps when offered. Shoot in bright light. Slow motion uses the full uncropped video frame and temporarily suspends grading and synthetic depth. Capture uses camera buffers directly. The app retimes sound and picture together for 30 fps playback. Sound will be lower in pitch. Allow extra time and storage for export. An export failure keeps the original high-speed take.
@@ -15,7 +24,7 @@ A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinde
 - **Expansive landscape** — Rotate the phone, select Video, then tap the frame and speed control. Try Large format 1.43, 24 fps when available, Prime at low strength and Daylight film. Use Depth off to retain detail at a distance.
 - **Dialogue** — Use Wide 1.90 and Natural depth. In the ellipsis menu, lock white balance under stable lighting and enable focus marks. Tap the two positions in the shot, then switch between A and B during the take. Marks remember positions. Tap to focus again if a subject moves. In Cinematic, double-tap a subject to request tracking.
 - **Night street** — Try Scope 2.39, Anamorphic, highlight flares and Tungsten. Isolated lamps produce a stronger response than broad bright surfaces. Use the Light dial to protect highlights. Leave depth off in very low light.
-- **Short vertical clip** — Hold the phone upright for 9:16 and enable the grid. Tap play after saving to review or share the last take before leaving Video. The saved copy stays in Photos.
+- **Short vertical clip** — Hold the phone upright for 9:16 and enable the grid. Open Gallery → Review last take to watch or share before leaving Video. The saved copy stays in Photos.
 
 ### Recording details
 
@@ -38,7 +47,9 @@ Before distributing, configure an Apple team, signing and provisioning for the r
 
 ### Physical-device checks before release
 
-1. Confirm a normal clip played in Photos has audible speech, then repeat inside LiveContainer. Check meter activity, disconnect a headset, and deny then restore mic permission. Test camera denial, Photos add-only denial and microphone denial separately. Verify silent capture and retry. Verify the last clip plays with sound, shares and returns to the finder.
-2. Record with both cameras at every offered speed and crop in portrait and both landscape orientations. Compare saved framing, focus position, clip duration, audio sync and motion against the finder. Switch modes rapidly and test an interruption and a background transition.
-3. Check a five-second take at each supported slow speed. Expect about 10, 20 and 40 seconds of playback respectively. Verify audio and motion stay aligned. Exercise native depth, People and Off. Check moving hair, dark scenes, a stationary background without people, switching between A and B, and flicker under indoor lights. Test a long take while watching heat, storage, dropped frames and memory.
-4. Verify RAW pairing, Live motion and return to the previous crop, the optional original, portrait lighting, and available depth in Photos. Test front-camera mirroring, manual controls, VoiceOver, Reduce Motion and the shortest landscape height.
+1. On a supported camera, set two physical marks with different subjects and check pulls in both directions. Tap during a pull and verify autofocus takes over. Track a person across the frame and out of view. Repeat after rotating, changing frame rate and leaving Cinematic. Verify AE and WB reset on exit.
+2. Check the gallery with add-only, limited, full and denied access. Trim a portrait and a landscape clip with and without sound. Verify orientation, duration and audio in Photos. Compare a cropped photo with its original. Check iCloud downloads, interrupted exports and returning to capture.
+3. Confirm a normal clip played in Photos has audible speech, then repeat inside LiveContainer. Check meter activity, disconnect a headset, and deny then restore mic permission. Test camera denial, Photos add-only denial and microphone denial separately. Verify silent capture and retry. Verify the last clip plays with sound, shares and returns to the finder.
+4. Record with both cameras at every offered speed and crop in portrait and both landscape orientations. Compare saved framing, focus position, clip duration, audio sync and motion against the finder. Switch modes rapidly and test an interruption and a background transition.
+5. Check a five-second take at each supported slow speed. Expect about 10, 20 and 40 seconds of playback respectively. Verify audio and motion stay aligned. Exercise native depth, People and Off. Check moving hair, dark scenes, a stationary background without people, switching between A and B, and flicker under indoor lights. Test a long take while watching heat, storage, dropped frames and memory.
+6. Verify RAW pairing, Live motion and return to the previous crop, the optional original, portrait lighting, and available depth in Photos. Test front-camera mirroring, manual controls, VoiceOver, Reduce Motion and the shortest landscape height.

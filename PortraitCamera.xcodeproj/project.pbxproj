@@ -13,8 +13,12 @@
 		A10000010000000000000003 /* CameraPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000003 /* CameraPreview.swift */; };
 		A10000010000000000000031 /* MovieCamera.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000031 /* MovieCamera.swift */; };
 		A10000010000000000000072 /* MovieSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000072 /* MovieSupport.swift */; };
+		A10000010000000000000073 /* VideoFocus.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000073 /* VideoFocus.swift */; };
+		A10000010000000000000074 /* EditRender.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000074 /* EditRender.swift */; };
 		A10000010000000000000004 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000004 /* ContentView.swift */; };
 		A10000010000000000000032 /* MovieView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000032 /* MovieView.swift */; };
+		A10000010000000000000075 /* StudioEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000075 /* StudioEditor.swift */; };
+		A10000010000000000000076 /* Gallery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000076 /* Gallery.swift */; };
 		A10000010000000000000005 /* CamProSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000006 /* CamProSettings.swift */; };
 		A10000010000000000000006 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000007 /* SettingsView.swift */; };
 		A10000010000000000000007 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000008 /* Assets.xcassets */; };
@@ -49,8 +53,12 @@
 		A20000010000000000000003 /* CameraPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraPreview.swift; sourceTree = "<group>"; };
 		A20000010000000000000031 /* MovieCamera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieCamera.swift; sourceTree = "<group>"; };
 		A20000010000000000000072 /* MovieSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieSupport.swift; sourceTree = "<group>"; };
+		A20000010000000000000073 /* VideoFocus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoFocus.swift; sourceTree = "<group>"; };
+		A20000010000000000000074 /* EditRender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditRender.swift; sourceTree = "<group>"; };
 		A20000010000000000000004 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A20000010000000000000032 /* MovieView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MovieView.swift; sourceTree = "<group>"; };
+		A20000010000000000000075 /* StudioEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioEditor.swift; sourceTree = "<group>"; };
+		A20000010000000000000076 /* Gallery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Gallery.swift; sourceTree = "<group>"; };
 		A20000010000000000000005 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A20000010000000000000006 /* CamProSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CamProSettings.swift; sourceTree = "<group>"; };
 		A20000010000000000000007 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
@@ -138,6 +146,8 @@
 				A20000010000000000000003 /* CameraPreview.swift */,
 				A20000010000000000000031 /* MovieCamera.swift */,
 				A20000010000000000000072 /* MovieSupport.swift */,
+				A20000010000000000000073 /* VideoFocus.swift */,
+				A20000010000000000000074 /* EditRender.swift */,
 			);
 			path = PortraitCamera/Camera;
 			sourceTree = "<group>";
@@ -147,6 +157,8 @@
 				children = (
 					A20000010000000000000004 /* ContentView.swift */,
 					A20000010000000000000032 /* MovieView.swift */,
+					A20000010000000000000075 /* StudioEditor.swift */,
+					A20000010000000000000076 /* Gallery.swift */,
 					A20000010000000000000007 /* SettingsView.swift */,
 				);
 			path = PortraitCamera/UI;
@@ -254,8 +266,12 @@
 				A10000010000000000000003 /* CameraPreview.swift in Sources */,
 				A10000010000000000000031 /* MovieCamera.swift in Sources */,
 				A10000010000000000000072 /* MovieSupport.swift in Sources */,
+				A10000010000000000000073 /* VideoFocus.swift in Sources */,
+				A10000010000000000000074 /* EditRender.swift in Sources */,
 					A10000010000000000000004 /* ContentView.swift in Sources */,
 					A10000010000000000000032 /* MovieView.swift in Sources */,
+					A10000010000000000000075 /* StudioEditor.swift in Sources */,
+					A10000010000000000000076 /* Gallery.swift in Sources */,
 					A10000010000000000000005 /* CamProSettings.swift in Sources */,
 					A10000010000000000000006 /* SettingsView.swift in Sources */,
 				);
@@ -303,7 +319,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 72;
+				CURRENT_PROJECT_VERSION = 73;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;
@@ -325,7 +341,7 @@
 				CODE_SIGN_IDENTITY = "";
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
-				CURRENT_PROJECT_VERSION = 72;
+				CURRENT_PROJECT_VERSION = 73;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PortraitCamera/Info.plist;
