@@ -1135,8 +1135,17 @@ struct ContentView: View {
                 film = nil
                 camera.movieVisible = false
                 UIApplication.shared.isIdleTimerDisabled = settings.keepScreenAwake
-                if mode != camera.captureMode { camera.setCaptureMode(mode) }
-                if scenePhase == .active { camera.start() }
+                let sameLens = mode == camera.captureMode
+                if !sameLens { camera.setCaptureMode(mode) }
+                if scenePhase == .active {
+                    camera.start()
+                    // The movie session releases lens/exposure locks. Restore
+                    // the actual still hardware before showing manual values.
+                    if sameLens && mode == .photo {
+                        if camera.manualControlsEnabled { camera.setManualControlsEnabled(true) }
+                        if camera.customExposure { camera.adjustExposure(true) }
+                    }
+                }
             } else if mode != camera.captureMode {
                 camera.setCaptureMode(mode)
             }

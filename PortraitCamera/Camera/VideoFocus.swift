@@ -128,6 +128,8 @@ final class SubjectFollower {
 struct PullControls: View {
     let camera: MovieCamera
     @ObservedObject var readout: FocusReadout
+    @Binding var magnify: Bool
+    let allowLoupe: Bool
     @AppStorage("focusPullSeconds") private var duration = 1.5
 
     var body: some View {
@@ -136,6 +138,12 @@ struct PullControls: View {
                 mark("A", value: $readout.first)
                 mark("B", value: $readout.second)
                 Spacer(minLength: 0)
+                if allowLoupe {
+                    Button { magnify.toggle() } label: {
+                        Image(systemName: magnify ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                            .frame(width: 44, height: 44)
+                    }.accessibilityLabel(magnify ? "Full preview" : "Magnify preview two times")
+                }
                 Menu {
                     ForEach([0.6, 1.5, 3.0, 5.0], id: \.self) { value in
                         Button { duration = value } label: {

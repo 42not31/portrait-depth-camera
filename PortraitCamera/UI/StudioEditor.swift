@@ -40,7 +40,9 @@ private final class EditSession: ObservableObject {
     private let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("Edit-" + UUID().uuidString, isDirectory: true)
     var ready: Bool { image != nil || player != nil }
-    var changed: Bool { grade != EditGrade() || silent || start > 0 || end < duration }
+    var changed: Bool {
+        grade.needsColour || grade.crop != .original || grade.turns != 0 || silent || start > 0 || end < duration
+    }
 
     func open(_ item: GalleryItem) {
         guard !ready else { return }
@@ -103,8 +105,11 @@ private final class EditSession: ObservableObject {
                 self.end = duration
                 self.audio = !sound.isEmpty
                 self.mix = mix
-                self.frameTime = interval.isNumeric && interval.seconds > 0 ? interval :
-                    CMTime(seconds: 1 / max(1, Double(rate)), preferredTimescale: 60000)
+                if interval.isNumeric, interval.seconds >= 1.0/240, interval.seconds <= 1 {
+                    self.frameTime = interval
+                } else if rate.isFinite && rate >= 1 && rate <= 240 {
+                    self.frameTime = CMTime(seconds: 1 / Double(rate), preferredTimescale: 60000)
+                }
                 let current = AVPlayerItem(asset: asset)
                 current.audioMix = mix
                 self.player = AVPlayer(playerItem: current)
@@ -129,9 +134,7 @@ private final class EditSession: ObservableObject {
                 }.value
                 if !Task.isCancelled, let result { self?.image = UIImage(cgImage: result) }
             } else if let asset {
-                let result = await Task.detached(priority: .userInitiated) {
-                    EditRender.composition(asset: asset, grade: current, frameTime: interval)
-                }.value
+                let result = await EditRender.previewComposition(asset, grade: current, frameTime: interval)
                 if !Task.isCancelled { self?.player?.currentItem?.videoComposition = result }
             }
         }

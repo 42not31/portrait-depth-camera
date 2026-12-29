@@ -50,6 +50,8 @@ struct MovieView<PickerBar: View>: View {
     @AppStorage("videoFrame") private var frame: FilmFrame = .full
     @AppStorage("videoRate") private var rate = 60
     @State private var slow = false
+    @State private var clean4K = false
+    @State private var magnify = false
     @State private var slowRate = 60
     @AppStorage("videoGrid") private var grid = false
     @State private var tool: MovieTool = .lens
@@ -109,7 +111,7 @@ struct MovieView<PickerBar: View>: View {
         currentMark = nil
     }
 
-    private func open(speed: Int? = nil, slowMotion: Bool? = nil) {
+    private func open(speed: Int? = nil, slowMotion: Bool? = nil, uhd: Bool? = nil) {
         resetPoints()
         panel = false
         bias = 0
@@ -117,7 +119,7 @@ struct MovieView<PickerBar: View>: View {
         let wantsSlow = slowMotion ?? slow
         let requested = speed ?? (wantsSlow ? slowRate : rate)
         movie.start(front: front, depth: depth, audio: audio, native: useNative, look: look,
-                    fps: requested, slow: wantsSlow, orientation: orientation)
+                    fps: requested, slow: wantsSlow, uhd: uhd ?? clean4K, orientation: orientation)
     }
 
     var body: some View {
@@ -178,6 +180,8 @@ struct MovieView<PickerBar: View>: View {
             movie.stop()
             releaseBackgroundTime()
         }
+        .onChange(of: panel) { _, visible in if !visible { magnify = false } }
+        .onChange(of: tool) { _, new in if new != .focus { magnify = false } }
         .onChange(of: orientation) { _, value in movie.rotate(value); resetPoints() }
         .onChange(of: frame) { _, value in resetPoints(); look.frame = value }
         .onChange(of: movie.canSetFocus) { _, available in if !available { marksOn = false; resetPoints() } }
@@ -189,7 +193,11 @@ struct MovieView<PickerBar: View>: View {
         .onChange(of: look) { _, value in movie.setLook(value) }
         .onChange(of: movie.phase) { _, phase in
             if phase == .ready || phase == .unavailable { releaseBackgroundTime() }
-            if phase == .ready { slow = movie.slowFactor > 1 }
+            if phase == .ready {
+                slow = movie.slowFactor > 1
+                clean4K = movie.isUHD
+                if !availableTools.contains(tool) { tool = .light }
+            }
             if phase == .saving || phase == .opening { panel = false }
             if phase == .opening { bias = 0; resetPoints(); marksOn = false; tool = .lens }
         }
@@ -227,8 +235,10 @@ struct MovieView<PickerBar: View>: View {
 
     private var finder: some View {
         GeometryReader { proxy in
+            let loupe = magnify && ready && panel && tool == .focus && movie.canPull && !movie.tracking
             MovieSurface(display: movie.display)
                 .frame(width: proxy.size.width, height: proxy.size.height)
+                .scaleEffect(loupe ? 2 : 1)
                 .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
                 .contentShape(Rectangle())
                 .gesture(
@@ -258,6 +268,15 @@ struct MovieView<PickerBar: View>: View {
                         }.stroke(.white.opacity(0.42), lineWidth: 0.65).allowsHitTesting(false)
                     }
                     SubjectReticle(readout: movie.readout)
+                    if loupe {
+                        VStack {
+                            Text("2× preview").font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(.black.opacity(0.7), in: Capsule())
+                                .padding(.top, 68)
+                            Spacer()
+                        }.allowsHitTesting(false)
+                    }
                     if let target {
                         Image(systemName: trackRequested ? "scope" : "viewfinder").font(.system(size: 50, weight: .light))
                             .shadow(radius: 4)
@@ -344,11 +363,12 @@ struct MovieView<PickerBar: View>: View {
         .accessibilityLabel("Switch camera")
     }
 
-    private func changeSpeed(_ value: Int, slowed: Bool) {
-        guard ready, value != movie.fps || slowed != (movie.slowFactor > 1) else { return }
+    private func changeSpeed(_ value: Int, slowed: Bool, uhd: Bool = false) {
+        guard ready, value != movie.fps || slowed != (movie.slowFactor > 1) || uhd != movie.isUHD else { return }
         if slowed { slowRate = value } else { rate = value }
         slow = slowed
-        open(speed: value, slowMotion: slowed)
+        clean4K = uhd
+        open(speed: value, slowMotion: slowed, uhd: uhd)
     }
 
     private func microphoneSettings() {
@@ -378,7 +398,7 @@ struct MovieView<PickerBar: View>: View {
     }
 
     @ViewBuilder private var speedChoices: some View {
-        if movie.slowFactor == 1 {
+        if movie.slowFactor == 1 && !movie.isUHD {
             Section(movie.quality + " pixels") {
                 Picker("Framing", selection: $frame) {
                     ForEach(FilmFrame.allCases, id: \.self) { choice in
@@ -387,10 +407,23 @@ struct MovieView<PickerBar: View>: View {
                 }.pickerStyle(.inline)
             }
         }
-        Section("Video") {
+        if !movie.ultraRates.isEmpty {
+            Menu {
+                Text("Full frame. Apply film and colour in the editor.")
+                ForEach(movie.ultraRates, id: \.self) { value in
+                    Button { changeSpeed(value, slowed: false, uhd: true) } label: {
+                        if movie.isUHD && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
+                        else { Text("\(value) fps") }
+                    }
+                }
+            } label: {
+                Label("4K · Clean", systemImage: "4k.tv")
+            }
+        }
+        Section("HD · Video") {
             ForEach(movie.rates.filter { $0 <= 60 }, id: \.self) { value in
                 Button { changeSpeed(value, slowed: false) } label: {
-                    if movie.slowFactor == 1 && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
+                    if !movie.isUHD && movie.slowFactor == 1 && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
                     else { Text("\(value) fps") }
                 }
             }
@@ -417,7 +450,7 @@ struct MovieView<PickerBar: View>: View {
                     speedChoices
                 } label: {
                     HStack(spacing: 8) {
-                        Text(movie.slowFactor > 1 ? "\(movie.slowFactor)× slow" : frameTitle(frame))
+                        Text(movie.isUHD ? "4K" : (movie.slowFactor > 1 ? "\(movie.slowFactor)× slow" : frameTitle(frame)))
                         Text("\(movie.fps) fps")
                         Image(systemName: "chevron.down").font(.caption2)
                     }
@@ -460,7 +493,7 @@ struct MovieView<PickerBar: View>: View {
                         panel = false
                         resetPoints()
                     })).disabled(!movie.canSetFocus)
-                    if movie.canLockExposure {
+                    if movie.canLockExposure && movie.shutter == .auto {
                         Toggle("Lock exposure", isOn: Binding(get: { movie.exposureLocked }, set: movie.lockExposure))
                     }
                     Toggle("Lock white balance", isOn: Binding(get: { movie.balanceLocked }, set: movie.lockBalance))
@@ -470,6 +503,7 @@ struct MovieView<PickerBar: View>: View {
                     Divider()
                     Button("Reset video look") {
                         look = FilmLook(lens: .off, frame: frame, flares: movie.allowsFlares)
+                        if movie.shutter != .auto { movie.setShutter(.auto) }
                         bias = 0
                         movie.expose(0)
                         if movie.balanceLocked { movie.lockBalance(false) }
@@ -514,6 +548,10 @@ struct MovieView<PickerBar: View>: View {
         if movie.trackLost { return "Tracking lost · Double-tap to follow again" }
         if movie.focusFixed { return "Focus held · Tap to release" }
         if movie.exposureLocked { return "Exposure locked" }
+        if movie.shutter != .auto {
+            return "1/\(movie.shutter.denominator(fps: movie.fps)) s  ·  ISO \(Int(movie.sensitivity.rounded()))"
+        }
+        if movie.isUHD && !recording { return "4K clean · Grade in Gallery" }
         if movie.slowFactor > 1 && !recording { return "Slow motion · Full frame, no effects" }
         if !recording && ready && rate != movie.fps && !movie.rates.isEmpty && !movie.rates.contains(rate) {
             return "\(movie.fps) fps on this camera"
@@ -524,20 +562,26 @@ struct MovieView<PickerBar: View>: View {
         return movie.message
     }
 
+    private var lightOnly: Bool { recording || movie.slowFactor > 1 || movie.isUHD }
+    private var lightTitle: String {
+        if movie.shutter != .auto { return movie.shutter.rawValue }
+        return String(format: "%+.1f EV", bias)
+    }
+
     private var controls: some View {
         let layout = landscape ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 0))
         return layout {
             Button {
-                if !panel && (recording || movie.slowFactor > 1) { tool = .light }
+                if !panel && lightOnly { tool = .light }
                 panel.toggle()
             } label: {
                 VStack(spacing: 3) {
-                    Image(systemName: panel ? "chevron.down" : (recording || movie.slowFactor > 1 ? "plusminus" : "camera.filters"))
-                    Text(recording || movie.slowFactor > 1 ? String(format: "%+.1f EV", bias) : (look.print == .clean ? (look.lens == .off ? "Looks" : look.lens.rawValue) : look.print.rawValue))
+                    Image(systemName: panel ? "chevron.down" : (lightOnly ? "plusminus" : "camera.filters"))
+                    Text(lightOnly ? lightTitle : (look.print == .clean ? (look.lens == .off ? "Looks" : look.lens.rawValue) : look.print.rawValue))
                         .font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
                 }.frame(width: 74, height: 46).camProGlass(Capsule())
             }.disabled(!ready && !recording)
-                .accessibilityLabel(panel ? "Close controls" : (recording || movie.slowFactor > 1 ? "Adjust exposure" : "Lens, film and light"))
+                .accessibilityLabel(panel ? "Close controls" : (lightOnly ? "Adjust exposure and focus" : "Lens, film, focus and light"))
             if !landscape { Spacer(minLength: 0) }
             Button {
                 panel = false
@@ -580,8 +624,8 @@ struct MovieView<PickerBar: View>: View {
                 }.accessibilityLabel("Focus controls")
             } else {
             Menu {
-                if movie.fps > 30 {
-                    Text("Depth is available at 30 fps or below.")
+                if movie.fps > 30 || movie.isUHD {
+                    Text("Depth is available in HD at 30 fps or below.")
                     Button("Use depth at 30 fps") {
                         if depth == .off { depth = .natural }
                         changeSpeed(30, slowed: false)
@@ -622,7 +666,7 @@ struct MovieView<PickerBar: View>: View {
     private var availableTools: [MovieTool] {
         MovieTool.allCases.filter { tool in
             switch tool {
-            case .lens, .print: return movie.slowFactor == 1
+            case .lens, .print: return movie.slowFactor == 1 && !movie.isUHD
             case .light: return true
             case .focus: return movie.canPull
             }
@@ -631,45 +675,15 @@ struct MovieView<PickerBar: View>: View {
 
     private var tools: some View {
         VStack(spacing: 6) {
-            if !recording && (movie.slowFactor == 1 || movie.canPull) {
+            if !recording && availableTools.count > 1 {
                 Picker("Movie tools", selection: $tool) {
                     ForEach(availableTools, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
             }
             if tool == .focus && movie.canPull {
-                PullControls(camera: movie, readout: movie.readout)
-            } else if tool == .light || recording || movie.slowFactor > 1 {
-                HStack {
-                    Text(String(format: "%+.1f EV", bias)).monospacedDigit()
-                    Spacer()
-                    if movie.canLockExposure {
-                        Button {
-                            movie.lockExposure(!movie.exposureLocked)
-                        } label: {
-                            Label("AE", systemImage: movie.exposureLocked ? "lock.fill" : "lock.open")
-                                .frame(minWidth: 50, minHeight: 44)
-                        }.accessibilityLabel(movie.exposureLocked ? "Unlock exposure" : "Lock exposure")
-                    }
-                    if movie.canLockBalance {
-                        Button {
-                            movie.lockBalance(!movie.balanceLocked)
-                        } label: {
-                            Label("WB", systemImage: movie.balanceLocked ? "lock.fill" : "lock.open")
-                                .padding(.horizontal, 10).frame(height: 44)
-                        }.accessibilityLabel(movie.balanceLocked ? "Unlock white balance" : "Lock white balance")
-                    }
-                    Button("Reset") {
-                        if movie.exposureLocked { movie.lockExposure(false) }
-                        bias = 0; movie.expose(0)
-                    }.frame(minHeight: 44)
-                }.font(.subheadline.weight(.semibold))
-                if movie.biasRange.lowerBound < movie.biasRange.upperBound {
-                    CameraDial(value: Binding(get: { bias }, set: {
-                        bias = ($0 * 10).rounded() / 10
-                        movie.expose(bias)
-                    }), limits: movie.biasRange, label: "Exposure", start: "sun.min", end: "sun.max", haptics: !recording)
-                        .disabled(movie.exposureLocked).opacity(movie.exposureLocked ? 0.5 : 1)
-                }
+                PullControls(camera: movie, readout: movie.readout, magnify: $magnify, allowLoupe: ready && !movie.tracking)
+            } else if tool == .light || lightOnly {
+                MovieLightControls(movie: movie, bias: $bias, recording: recording)
             } else if tool == .lens {
                 ScrollViewReader { reader in
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -750,6 +764,83 @@ struct MovieView<PickerBar: View>: View {
                 }
             }
         default: permissionAlert = true
+        }
+    }
+}
+
+private struct MovieLightControls: View {
+    @ObservedObject var movie: MovieCamera
+    @Binding var bias: Double
+    let recording: Bool
+    private var automatic: Bool { movie.shutter == .auto }
+
+    private var shutter: some View {
+        Menu {
+            Text("Choose a shutter, then set ISO with the dial.")
+            ForEach(movie.exposureChoices, id: \.self) { angle in
+                Button { movie.setShutter(angle) } label: {
+                    let name = title(angle)
+                    if movie.shutter == angle { Label(name, systemImage: "checkmark") }
+                    else { Text(name) }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(automatic ? "Shutter" : movie.shutter.rawValue)
+                Image(systemName: "chevron.down").font(.caption2)
+            }.frame(minWidth: 55, minHeight: 44)
+        }.accessibilityLabel("Shutter angle or speed").accessibilityValue(title(movie.shutter))
+    }
+
+    private func title(_ setting: MotionShutter) -> String {
+        switch setting {
+        case .half, .quarter:
+            return "\(setting.rawValue) · 1/\(setting.denominator(fps: movie.fps)) s"
+        default: return setting.rawValue
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 3) {
+            HStack(spacing: 5) {
+                if movie.exposureChoices.count > 1 { shutter }
+                Spacer(minLength: 2)
+                if movie.canLockExposure && automatic {
+                    Button { movie.lockExposure(!movie.exposureLocked) } label: {
+                        Label("AE", systemImage: movie.exposureLocked ? "lock.fill" : "lock.open")
+                            .frame(minWidth: 48, minHeight: 44)
+                    }.accessibilityLabel(movie.exposureLocked ? "Unlock exposure" : "Lock exposure")
+                }
+                if movie.canLockBalance {
+                    Button { movie.lockBalance(!movie.balanceLocked) } label: {
+                        Label("WB", systemImage: movie.balanceLocked ? "lock.fill" : "lock.open")
+                            .frame(minWidth: 48, minHeight: 44)
+                    }.accessibilityLabel(movie.balanceLocked ? "Unlock white balance" : "Lock white balance")
+                }
+                Button("Reset") {
+                    if !automatic { movie.setShutter(.auto) }
+                    if movie.exposureLocked { movie.lockExposure(false) }
+                    if movie.balanceLocked { movie.lockBalance(false) }
+                    bias = 0
+                    movie.expose(0)
+                }.frame(minWidth: 48, minHeight: 44)
+            }.font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            HStack(spacing: 8) {
+                if !automatic {
+                    CameraDial(value: Binding(get: { log2(movie.sensitivity) }, set: {
+                        movie.setShutter(movie.shutter, iso: exp2($0))
+                    }), limits: log2(movie.isoBounds.lowerBound)...log2(movie.isoBounds.upperBound),
+                    label: "ISO", start: "sun.min", end: "sun.max", haptics: !recording)
+                    Text("ISO \(Int(movie.sensitivity.rounded()))")
+                } else if movie.biasRange.lowerBound < movie.biasRange.upperBound {
+                    CameraDial(value: Binding(get: { bias }, set: {
+                        let next = ($0 * 10).rounded() / 10
+                        if bias != next { bias = next; movie.expose(next) }
+                    }), limits: movie.biasRange, label: "Exposure", start: "sun.min", end: "sun.max", haptics: !recording)
+                        .disabled(movie.exposureLocked).opacity(movie.exposureLocked ? 0.5 : 1)
+                    Text(String(format: "%+.1f EV", bias))
+                }
+            }.font(.caption.monospacedDigit()).fixedSize(horizontal: false, vertical: true)
         }
     }
 }

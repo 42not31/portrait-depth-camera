@@ -142,22 +142,49 @@ enum MovieFormat {
 
     // Prefer the lowest-bandwidth SDR format at the requested size and rate.
     // Do not ask a 30 fps preset to run at 60 or higher.
-    static func select(_ device: AVCaptureDevice, fps: Int, native: Bool) -> AVCaptureDevice.Format? {
+    static func select(_ device: AVCaptureDevice, fps: Int, native: Bool, ultra: Bool = false) -> AVCaptureDevice.Format? {
         var best: AVCaptureDevice.Format?
         var bestCost = Double.infinity
         for format in device.formats {
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
-            guard (size.width == 1920 && size.height == 1080) ||
-                  (!native && size.width == 1280 && size.height == 720),
-                  supports(format, fps: fps, native: native) else { continue }
+            let matches: Bool
+            if ultra { matches = size.width == 3840 && size.height == 2160 && !native && fps <= 60 }
+            else {
+                matches = (size.width == 1920 && size.height == 1080) ||
+                          (!native && size.width == 1280 && size.height == 720)
+            }
+            guard matches, supports(format, fps: fps, native: native) else { continue }
             let pixel = CMFormatDescriptionGetMediaSubType(format.formatDescription)
             let sdr = pixel == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
                       pixel == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            if ultra && !sdr { continue }
             let top = format.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 240
-            let cost = (size.width == 1920 ? 0.0 : 1000.0) + (sdr ? 0.0 : 500.0) + top
+            let cost = (size.width == 1280 ? 1000.0 : 0.0) + (sdr ? 0.0 : 500.0) + top + (format.isVideoBinned ? 60 : 0)
             if cost < bestCost { best = format; bestCost = cost }
         }
         return best
+    }
+}
+
+enum MotionShutter: String, CaseIterable {
+    case auto = "Auto", half = "180°", quarter = "90°", mains = "1/50", short = "1/100"
+
+    func denominator(fps: Int) -> Int {
+        switch self {
+        case .auto: return 0
+        case .half: return fps * 2
+        case .quarter: return fps * 4
+        case .mains: return 50
+        case .short: return 100
+        }
+    }
+
+    func exposure(_ format: AVCaptureDevice.Format, fps: Int) -> CMTime? {
+        let divisor = denominator(fps: fps)
+        guard divisor >= fps, divisor > 0 else { return nil }
+        let span = CMTime(value: 1, timescale: CMTimeScale(divisor))
+        guard format.minExposureDuration <= span, span <= format.maxExposureDuration else { return nil }
+        return span
     }
 }
 

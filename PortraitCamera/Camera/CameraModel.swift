@@ -505,6 +505,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var pendingStill: Data?
     private let saveQueue = DispatchQueue(label: "camera.still-save", qos: .userInitiated)
     private var savesInProgress = 0
+    private var bulkySavePending = false
     @Published private(set) var saveQueueFull = false
     private var liveMovie: URL?
     var liveFramingAvailable: Bool {
@@ -1605,10 +1606,13 @@ final class CameraModel: NSObject, ObservableObject {
         let latestThumbnail = makeLatestThumbnail(from: data)
         let complete: (String?, String?) -> Void = { identifier, message in
             self.sessionQueue.async {
-                if queuedStill { self.savesInProgress -= 1 }
-                else { self.captureInFlight = false }
+                if queuedStill {
+                    self.savesInProgress = max(0, self.savesInProgress - 1)
+                    if self.savesInProgress == 0 { self.bulkySavePending = false }
+                } else { self.captureInFlight = false }
+                let blocked = self.bulkySavePending || self.savesInProgress >= 2
                 DispatchQueue.main.async {
-                    if queuedStill { self.saveQueueFull = false }
+                    if queuedStill { self.saveQueueFull = blocked }
                     else { self.isCapturing = false }
                     if let identifier {
                         ShotIndex.add(identifier)
@@ -1983,7 +1987,13 @@ final class CameraModel: NSObject, ObservableObject {
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
             "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)
         ]).applyingFilter("CIColorClamp")
-        var defocus = weighted.settingAlphaOne(in: reduced.extent).applyingFilter("CIBlendWithMask", parameters: [
+        // CIColorMatrix operates on straight colour. Replacing alpha here
+        // preserves the hue and luminance of partially covered pixels.
+        let normalized = weighted.applyingFilter("CIColorMatrix", parameters: [
+            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+            "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 1)
+        ])
+        var defocus = normalized.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: reduced, kCIInputMaskImageKey: confidence
         ]).cropped(to: reduced.extent)
         if activeCinematicLensEffect == .swirl {
@@ -2514,7 +2524,8 @@ extension CameraModel: AVCapturePhotoCaptureDelegate {
         sessionQueue.async {
             self.savesInProgress += 1
             self.captureInFlight = false
-            let full = raw != nil || safety != nil || self.savesInProgress >= 2
+            self.bulkySavePending = self.bulkySavePending || raw != nil || safety != nil
+            let full = self.bulkySavePending || self.savesInProgress >= 2
             DispatchQueue.main.async {
                 self.saveQueueFull = full
                 self.isCapturing = false

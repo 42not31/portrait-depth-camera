@@ -82,8 +82,10 @@ private final class FilmTake {
         url = directory.appendingPathComponent(UUID().uuidString + ".mov")
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
-        let codec: AVVideoCodecType = fps > 60 ? .hevc : .h264
-        let bitrate = min(100_000_000, max(18_000_000, fps * 500_000))
+        let ultra = max(width, height) >= 3840
+        let codec: AVVideoCodecType = fps > 60 || ultra ? .hevc : .h264
+        let bitrate = ultra ? max(45_000_000, fps * 1_400_000) :
+            min(100_000_000, max(18_000_000, fps * 500_000))
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: codec, AVVideoWidthKey: width, AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
@@ -145,6 +147,14 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     @Published private(set) var trackLost = false
     @Published private(set) var canLockExposure = false
     @Published private(set) var exposureLocked = false
+    @Published private(set) var exposureChoices: [MotionShutter] = []
+    @Published private(set) var shutter = MotionShutter.auto
+    @Published private(set) var sensitivity = 100.0
+    @Published private(set) var isoBounds = 25.0...800.0
+    @Published private(set) var ultraRates: [Int] = []
+    @Published private(set) var isUHD = false
+    private var manualShutter = MotionShutter.auto
+    private var ultra = false
     private var heldExposure = false
     private var focusTicket = 0
     private lazy var follower = SubjectFollower(owner: queue)
@@ -241,7 +251,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         display.videoGravity = .resizeAspect
     }
 
-    func start(front: Bool, depth: FilmDepth, audio: Bool, native: Bool, look: FilmLook, fps: Int, slow: Bool, orientation: AVCaptureVideoOrientation) {
+    func start(front: Bool, depth: FilmDepth, audio: Bool, native: Bool, look: FilmLook, fps: Int, slow: Bool, uhd: Bool, orientation: AVCaptureVideoOrientation) {
         phase = .opening
         preparing = "Opening video…"
         balanceLocked = false
@@ -253,7 +263,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         message = nil
         queue.async {
             self.active = true
-            self.route = native && self.allowsDepth && depth != .off && fps <= 30 ? .cinematic : .wide
+            self.ultra = uhd && !slow && fps <= 60
+            self.route = native && !self.ultra && self.allowsDepth && depth != .off && fps <= 30 ? .cinematic : .wide
             self.audio.route = audio ? .shared : .disabled
             self.requestedSlow = slow
             self.pendingMessage = nil
@@ -291,6 +302,8 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         DispatchQueue.main.async {
             self.readout.reset()
             self.exposureLocked = false
+            self.shutter = .auto
+            self.exposureChoices = []
             self.canPull = false
         }
         observers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -308,7 +321,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                     if d.isFocusPointOfInterestSupported { d.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
                     d.focusMode = .continuousAutoFocus
                 }
-                if heldExposure && !cinematicActive && d.isExposureModeSupported(.continuousAutoExposure) {
+                if (heldExposure || manualShutter != .auto) && !cinematicActive && d.isExposureModeSupported(.continuousAutoExposure) {
                     d.exposureMode = .continuousAutoExposure
                 }
                 if let mode = restoreBalance, lockedBalance, d.isWhiteBalanceModeSupported(mode) {
@@ -328,6 +341,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             session.commitConfiguration()
         }
         heldExposure = false
+        manualShutter = .auto
         audio.close()
         restoreSmoothFocus = nil
         session = nil
@@ -371,6 +385,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if audioConflict && wantsSound && audio.route != .disabled {
             audio.route = audio.route == .shared ? .isolated : .disabled
             retry = audio.route == .isolated ? "Reconnecting microphone…" : "Restoring preview…"
+        } else if ultra {
+            ultra = false
+            pendingMessage = "4K unavailable. Switched to HD."
+            retry = "Restoring HD…"
         } else if oldRoute == .cinematic {
             route = .wide
             retry = "Switching to wide camera…"
@@ -497,6 +515,10 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let position: AVCaptureDevice.Position = front ? .front : .back
             let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position) ?? device
             let supported = MovieFormat.speeds.filter { MovieFormat.select(wide, fps: $0, native: false) != nil }
+            let fourK = MovieFormat.speeds.filter { $0 <= 60 &&
+                MovieFormat.select(wide, fps: $0, native: false, ultra: true) != nil
+            }
+            let clean = ultra
             try applyRate(requestedRate, to: source)
             let actualRate = captureRate
             factor = requestedSlow && [60,120,240].contains(actualRate) ? actualRate / 30 : 1
@@ -513,6 +535,14 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             }
             let balance = device.isWhiteBalanceModeSupported(.locked) && device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance)
             let canRack = supportsPull(device)
+            let activeFormat = device.activeFormat
+            let shutterEnabled = !cinematicActive && slow == 1 && actualRate <= 60 &&
+                device.isExposureModeSupported(.custom) && device.isExposureModeSupported(.continuousAutoExposure) &&
+                activeFormat.minISO > 0 && activeFormat.maxISO > activeFormat.minISO
+            let shutterModes: [MotionShutter] = shutterEnabled ? MotionShutter.allCases.filter {
+                $0 == .auto || $0.exposure(activeFormat, fps: actualRate) != nil
+            } : []
+            let range = shutterEnabled ? (Double(activeFormat.minISO)...Double(activeFormat.maxISO)) : (25.0...800.0)
             let ae = !cinematicActive && device.isExposureModeSupported(.locked) && device.isExposureModeSupported(.continuousAutoExposure)
             let focus = device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.continuousAutoFocus)
             let minBias = min(0, max(-2, Double(device.minExposureTargetBias)))
@@ -548,10 +578,14 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 f = input.simulatedAperture
             }
             let actual = f
-            let useMatte = !native && depth != .off && allowsDepth && actualRate <= 30
+            let useMatte = !clean && !native && depth != .off && allowsDepth && actualRate <= 30
             personDepth = useMatte
             DispatchQueue.main.async {
                 self.rates = supported
+                self.isUHD = clean
+                self.ultraRates = fourK
+                self.isoBounds = range
+                self.exposureChoices = shutterModes
                 self.slowFactor = slow
                 self.focusFixed = false
                 if let notice { self.message = notice }
@@ -587,11 +621,11 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         capture.addInput(source)
         input = source
         let native = route == .cinematic
-        if let format = MovieFormat.select(device, fps: requestedRate, native: native) {
+        if let format = MovieFormat.select(device, fps: requestedRate, native: native, ultra: ultra) {
             try device.lockForConfiguration()
             device.activeFormat = format
             device.unlockForConfiguration()
-        } else if !native && requestedRate <= 30 {
+        } else if !native && !ultra && requestedRate <= 30 {
             let preset: AVCaptureSession.Preset = capture.canSetSessionPreset(.hd1920x1080) ? .hd1920x1080 : .hd1280x720
             guard capture.canSetSessionPreset(preset) else { throw FilmError.camera }
             capture.sessionPreset = preset
@@ -651,12 +685,15 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let native = route == .cinematic
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
+        if !native && device.exposureMode == .custom && device.isExposureModeSupported(.continuousAutoExposure) {
+            device.exposureMode = .continuousAutoExposure
+        }
         if #available(iOS 18.0, *), device.isAutoVideoFrameRateEnabled {
             device.isAutoVideoFrameRateEnabled = false
         }
         guard let rate = [requested, 30, 25, 24].first(where: {
             MovieFormat.supports(device.activeFormat, fps: $0, native: native)
-        }), requested <= 30 || rate == requested else { throw FilmError.camera }
+        }), (!ultra && requested <= 30) || rate == requested else { throw FilmError.camera }
         let step = CMTime(value: 1, timescale: CMTimeScale(rate))
         if device.activeVideoMaxFrameDuration < step { device.activeVideoMaxFrameDuration = step }
         device.activeVideoMinFrameDuration = step
@@ -731,7 +768,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     func setLook(_ value: FilmLook) {
         queue.async {
             guard self.take == nil else { return }
-            if self.look.frame != value.frame && self.factor == 1 { self.resetFrames() }
+            if self.look.frame != value.frame && self.factor == 1 && !self.ultra { self.resetFrames() }
             self.look = value
         }
     }
@@ -776,6 +813,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func beginPull(to value: Float, seconds: Double, on device: AVCaptureDevice) {
         if follower.active { endTracking() }
+        else { DispatchQueue.main.async { if self.trackLost { self.trackLost = false } } }
         focusTicket &+= 1
         let ticket = focusTicket
         let start = device.lensPosition
@@ -887,10 +925,43 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    // Seed ISO from the metered exposure when setting a shutter. Leave it
+    // fixed for the shot so a passing highlight cannot pump the exposure.
+    func setShutter(_ selection: MotionShutter, iso: Double? = nil) {
+        queue.async {
+            guard !self.cinematicActive, self.factor == 1, self.captureRate <= 60,
+                  let d = self.input?.device, d.isExposureModeSupported(.custom),
+                  d.isExposureModeSupported(.continuousAutoExposure),
+                  (try? d.lockForConfiguration()) != nil else { return }
+            defer { d.unlockForConfiguration() }
+            let f = d.activeFormat
+            if selection == .auto {
+                d.exposureMode = .continuousAutoExposure
+                self.manualShutter = .auto
+                self.heldExposure = false
+                DispatchQueue.main.async { self.shutter = .auto; self.exposureLocked = false }
+                return
+            }
+            guard let duration = selection.exposure(f, fps: self.captureRate),
+                  duration <= d.activeVideoMaxFrameDuration, f.minISO > 0, f.maxISO > f.minISO else { return }
+            let proposed = iso ?? Double(d.iso) * d.exposureDuration.seconds / duration.seconds
+            guard proposed.isFinite else { return }
+            let value = min(f.maxISO, max(f.minISO, Float(proposed)))
+            d.setExposureModeCustom(duration: duration, iso: value, completionHandler: nil)
+            self.manualShutter = selection
+            self.heldExposure = false
+            DispatchQueue.main.async {
+                if self.shutter != selection { self.shutter = selection }
+                self.sensitivity = Double(value)
+                if self.exposureLocked { self.exposureLocked = false }
+            }
+        }
+    }
+
     func lockExposure(_ lock: Bool) {
         queue.async {
             let mode: AVCaptureDevice.ExposureMode = lock ? .locked : .continuousAutoExposure
-            guard !self.cinematicActive, let d = self.input?.device,
+            guard !self.cinematicActive, self.manualShutter == .auto, let d = self.input?.device,
                   d.isExposureModeSupported(mode), (try? d.lockForConfiguration()) != nil else { return }
             d.exposureMode = mode
             d.unlockForConfiguration()
@@ -928,7 +999,11 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let vertical = orientation == .portrait
         guard (h > w) == vertical, min(w,h) > 32 else { return }
         sourceSize = CGSize(width: w, height: h)
-        let (width, height) = factor > 1 ? (w, h) : look.frame.pixels(w, h)
+        if ultra && (max(w, h) != 3840 || min(w, h) != 2160) {
+            recover("4K buffer size unavailable.")
+            return
+        }
+        let (width, height) = factor > 1 || ultra ? (w, h) : look.frame.pixels(w, h)
         let size = CGSize(width: width, height: height)
         if outputSize != .zero && size != outputSize {
             guard take == nil else { finish(note: "Frame size changed. Clip saved."); return }
@@ -936,7 +1011,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         if let take, take.writer.status == .failed { finish() }
         if renderer.requiresFlushToResumeDecoding { renderer.flush() }
-        let displayRate = captureRate > 60 || ProcessInfo.processInfo.isLowPowerModeEnabled ? 30.0 : 60.0
+        let displayRate = captureRate > 60 || ultra || ProcessInfo.processInfo.isLowPowerModeEnabled ? 30.0 : 60.0
         let show = renderer.isReadyForMoreMediaData && time.seconds - lastDisplay >= 0.95 / displayRate
         guard show || take != nil else { return }
         outputSize = size
@@ -944,7 +1019,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let crop = CGRect(x: (w - width)/2, y: (h - height)/2, width: width, height: height)
             follower.update(source, crop: crop) { [weak self] box in self?.follow(box) }
         }
-        let passthrough = factor > 1 || (width == w && height == h && !personDepth &&
+        let passthrough = ultra || factor > 1 || (width == w && height == h && !personDepth &&
             (look.lens == .off || !allowsLens || look.strength == 0) &&
             (!look.style || style.isNeutral) && (look.print == .clean || look.density == 0 || !allowsFilm))
         let buffer: CVPixelBuffer
@@ -1219,7 +1294,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             // Broken files must never block retrying later recordings.
             Task { [self] in
                 let tracks = try? await AVURLAsset(url: url).loadTracks(withMediaType: .video)
-                resumeSave(url, playable: tracks?.isEmpty == false)
+                self.resumeSave(url, playable: tracks?.isEmpty == false)
             }
         }
     }

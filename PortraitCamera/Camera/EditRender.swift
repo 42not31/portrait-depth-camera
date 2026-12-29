@@ -147,6 +147,11 @@ enum EditRender {
         return base
     }
 
+    static func previewComposition(_ asset: AVAsset, grade: EditGrade, frameTime: CMTime) async -> AVVideoComposition? {
+        guard !Task.isCancelled else { return nil }
+        return composition(asset: asset, grade: grade, frameTime: frameTime)
+    }
+
     static func video(asset: AVAsset, mix: AVAudioMix?, grade: EditGrade, cut: VideoCut,
                       frameTime: CMTime, output: URL, progress: @escaping (Float) -> Void) async throws {
         let audio = try await asset.loadTracks(withMediaType: .audio)
@@ -174,6 +179,7 @@ enum EditRender {
                 progress(encoder.progress)
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
+            if encoder.status == .exporting || encoder.status == .waiting { encoder.cancelExport() }
         }
         defer { reports.cancel() }
         try Task.checkCancellation()
@@ -181,7 +187,7 @@ enum EditRender {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 encoder.exportAsynchronously { continuation.resume() }
             }
-        }, onCancel: { encoder.cancelExport() })
+        }, onCancel: { reports.cancel() })
         try Task.checkCancellation()
         guard encoder.status == .completed else { throw EditError.export }
         let file = AVURLAsset(url: output)
