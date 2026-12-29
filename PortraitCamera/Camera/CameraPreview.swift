@@ -45,6 +45,7 @@ struct CameraPreview: UIViewRepresentable {
 final class PreviewView: UIView {
     private let previewLayer = AVCaptureVideoPreviewLayer()
     private var lastDigitalZoom: CGFloat = 1.0
+    private weak var configuredConnection: AVCaptureConnection?
     private var lastOrientation: AVCaptureVideoOrientation?
     private var lastMirroring: Bool?
     private var pinchStartZoom: CGFloat = 1.0
@@ -94,6 +95,13 @@ final class PreviewView: UIView {
         self.onTap = onTap
         self.onHold = onHold
         self.onZoomChanged = onZoomChanged
+        // Replacing a camera input can replace its connection without changing
+        // the device orientation or the user's mirroring preference.
+        if configuredConnection !== previewLayer.connection {
+            configuredConnection = previewLayer.connection
+            lastOrientation = nil
+            lastMirroring = nil
+        }
         setVideoOrientation(orientation)
         setVideoMirroring(isMirrored)
         setDigitalZoom(digitalZoom)
@@ -202,11 +210,14 @@ final class EffectDisplay {
     }
 
     func draw(buffer: CVPixelBuffer, state: PreviewState,
-              filters: @escaping (CIImage, [SIMD4<Float>]) -> CIImage) {
-        guard let context, let queue, slot.wait(timeout: .now()) == .success else { return }
+              filters: @escaping (CIImage, [SIMD4<Float>]) -> CIImage) -> Bool {
+        guard let context, let queue, slot.wait(timeout: .now()) == .success else { return false }
+        let submitted = CACurrentMediaTime()
         renderQueue.async { [self] in
             autoreleasepool {
-                guard let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
+                // Don't replay stale viewfinder work after a layer resize or GPU stall.
+                guard CACurrentMediaTime() - submitted < 0.15,
+                      let command = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else {
                     slot.signal()
                     return
                 }
@@ -237,6 +248,7 @@ final class EffectDisplay {
                 command.commit()
             }
         }
+        return true
     }
 
     // These textures are owned by renderQueue. Upload once per selected cube.
@@ -300,10 +312,13 @@ final class EffectDisplay {
     }
 
     private func lightPositions(_ buffer: CVPixelBuffer, state: PreviewState, target: MTLTexture) -> [SIMD4<Float>] {
-        guard !state.hidden, state.lens == .anamorphic else { return [] }
+        guard !state.hidden, state.lens == .anamorphic, state.lensStrength > 0 else { return [] }
         switch state.flareMode {
         case .off: return []
-        case .auto: return previewLights(buffer, target: target, zoom: state.zoom)
+        case .auto:
+            guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                  CVPixelBufferGetPlaneCount(buffer) >= 2 else { return [] }
+            return previewLights(buffer, target: target, zoom: state.zoom)
         case .tap:
             let x = state.mirrored ? 1 - state.flarePoint.x : state.flarePoint.x
             return [SIMD4(Float(x), Float(state.flarePoint.y), 1, 0)]

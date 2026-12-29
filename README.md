@@ -2,6 +2,17 @@
 
 A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinder. Main test device is iPhone 13. The deployment target is iOS 17. Camera capabilities are checked at runtime.
 
+## Recording fixes (source changes after Build 73)
+
+- Video keeps the selected resolution and rate during microphone recovery. If the camera cannot start, use **Format** to change the selection or **Use HD 30** where supported.
+- The mic menu can reconnect or try the iPhone microphone while keeping the viewfinder open. In LiveContainer the host still needs microphone permission. CamPro requires a signal before starting a sound take. Choose **Mute microphone** for silent shooting.
+- Open **Video → … → Video diagnostics** for the requested format, camera and delivered rates, last take and file details, audio route and last camera issue. Wait a second after switching speeds for the input estimate. A slow clip can show 120 fps captured and 30 fps in the finished file. Copy details only if you want to share them.
+- Portrait style changes skip duplicate redraws. Switching camera inputs refreshes orientation and mirroring. The still and video previews skip stale work under load.
+
+### Checking a test clip
+
+Use the original MOV. For example, check a short 4K60 clip with speech using `python3 Tests/verify_movie.py take.mov --fps 60 --size 3840 2160`. For a five-second 120 fps take exported at quarter speed, use `--fps 30 --duration 20`. Add `--muted` only for intentionally silent clips. The script needs FFmpeg and ffprobe on the computer. It checks track boundaries and signal, not lip sync or microphone quality.
+
 ## Build 73
 
 - **4K clean.** In Video open the speed menu → 4K · Clean. Choose an available rate up to 60 fps. Full-frame HEVC passes through without cropping, live colour or synthetic blur. Focus and exposure still work where supported. Use Gallery to add colour later. The finder is capped at 30 fps in this mode. Select an HD rate to restore the look controls and depth.
@@ -15,7 +26,7 @@ A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinde
 
 ## Video speeds and audio
 
-- **Speed** — Open the frame and speed menu. Video offers 24, 25, 30, 50 and 60 fps where supported. Selecting a speed changes the camera format. The active frame rate appears in the finder. A saved preference takes priority over the 60 fps default.
+- **Speed** — Open the frame and speed menu. Video offers 24, 25, 30, 50 and 60 fps where supported. Selecting a speed changes the camera format. The finder shows the requested frame rate. Diagnostics report measured delivery separately. A saved preference takes priority over the 60 fps default.
 - **Slow motion** — Choose 2× at 60 fps, 4× at 120 fps or 8× at 240 fps when offered. Shoot in bright light. Slow motion uses the full uncropped video frame and temporarily suspends grading and synthetic depth. Capture uses camera buffers directly. The app retimes sound and picture together for 30 fps playback. Sound will be lower in pitch. Allow extra time and storage for export. An export failure keeps the original high-speed take.
 - **Audio** — Wait for the input meter. If it stays off, tap the mic to reconnect. Check Settings → Privacy & Security → Microphone for CamPro or the copy of LiveContainer that launches it. Close other recorders or disconnect a headset and retry. Capture without audio requires explicitly choosing Mute microphone.
 - **Focus** — Tap to refocus. Hold for a fixed distance where available. Tap again to release. The regular camera uses smooth autofocus where available. Cinematic supports double-tap tracking. Depth is reserved for 30 fps or below. At higher rates use the depth button to switch back.

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 import Photos
 import AVKit
@@ -61,6 +62,8 @@ struct MovieView<PickerBar: View>: View {
     @State private var marks: [CGPoint] = []
     @State private var currentMark: Int?
     @State private var microphoneAlert = false
+    @State private var diagnosticsVisible = false
+    @State private var report = ""
     @Environment(\.scenePhase) private var scene
     @Environment(\.verticalSizeClass) private var heightClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -218,6 +221,10 @@ struct MovieView<PickerBar: View>: View {
                 open()
             }
         }
+        .alert("Video diagnostics", isPresented: $diagnosticsVisible) {
+            Button("Copy details") { UIPasteboard.general.string = report }
+            Button("Done", role: .cancel) {}
+        } message: { Text(report) }
         .alert("Allow Photos access", isPresented: $permissionAlert) {
             Button("Settings") {
                 if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -364,7 +371,8 @@ struct MovieView<PickerBar: View>: View {
     }
 
     private func changeSpeed(_ value: Int, slowed: Bool, uhd: Bool = false) {
-        guard ready, value != movie.fps || slowed != (movie.slowFactor > 1) || uhd != movie.isUHD else { return }
+        guard movie.phase == .unavailable ||
+            (ready && (value != movie.fps || slowed != (movie.slowFactor > 1) || uhd != movie.isUHD)) else { return }
         if slowed { slowRate = value } else { rate = value }
         slow = slowed
         clean4K = uhd
@@ -375,17 +383,35 @@ struct MovieView<PickerBar: View>: View {
         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
 
+    private func setAudio(_ enabled: Bool, phone: Bool = false) {
+        audio = enabled
+        movie.setMicrophone(enabled, preferPhone: phone)
+    }
+
+    private var diagnosticButton: some View {
+        Button("Video diagnostics", systemImage: "waveform.path.ecg") {
+            movie.diagnostics { text in
+                report = text
+                diagnosticsVisible = true
+            }
+        }
+    }
+
     private var microphoneControl: some View {
         Menu {
             Text(movie.microphone.explanation)
+            if audio && !movie.microphoneDetail.isEmpty { Text(movie.microphoneDetail) }
             if audio {
                 if movie.microphone == .permission {
                     Button("Open Settings", systemImage: "gearshape") { microphoneSettings() }
                 }
-                Button("Reconnect microphone", systemImage: "arrow.clockwise") { open() }
-                Button("Mute microphone", systemImage: "mic.slash") { audio = false; open() }
+                Button("Reconnect microphone", systemImage: "arrow.clockwise") { setAudio(true) }
+                if movie.microphone != .permission {
+                    Button("Try iPhone microphone", systemImage: "iphone") { setAudio(true, phone: true) }
+                }
+                Button("Mute microphone", systemImage: "mic.slash") { setAudio(false) }
             } else {
-                Button("Enable microphone", systemImage: "mic") { audio = true; open() }
+                Button("Enable microphone", systemImage: "mic") { setAudio(true) }
             }
         } label: {
             HStack(spacing: 5) {
@@ -393,12 +419,12 @@ struct MovieView<PickerBar: View>: View {
                 if movie.sound { MicrophoneLevel(meter: movie.meter) }
             }.frame(width: movie.sound ? 62 : 44, height: 44).camProGlass(Capsule())
         }
-        .disabled(!ready && movie.phase != .unavailable)
+        .disabled(!ready)
         .accessibilityLabel("Microphone").accessibilityValue(movie.microphone.explanation)
     }
 
     @ViewBuilder private var speedChoices: some View {
-        if movie.slowFactor == 1 && !movie.isUHD {
+        if ready && movie.slowFactor == 1 && !movie.isUHD {
             Section(movie.quality + " pixels") {
                 Picker("Framing", selection: $frame) {
                     ForEach(FilmFrame.allCases, id: \.self) { choice in
@@ -412,7 +438,7 @@ struct MovieView<PickerBar: View>: View {
                 Text("Full frame. Apply film and colour in the editor.")
                 ForEach(movie.ultraRates, id: \.self) { value in
                     Button { changeSpeed(value, slowed: false, uhd: true) } label: {
-                        if movie.isUHD && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
+                        if ready && movie.isUHD && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
                         else { Text("\(value) fps") }
                     }
                 }
@@ -423,7 +449,7 @@ struct MovieView<PickerBar: View>: View {
         Section("HD · Video") {
             ForEach(movie.rates.filter { $0 <= 60 }, id: \.self) { value in
                 Button { changeSpeed(value, slowed: false) } label: {
-                    if !movie.isUHD && movie.slowFactor == 1 && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
+                    if ready && !movie.isUHD && movie.slowFactor == 1 && value == movie.fps { Label("\(value) fps", systemImage: "checkmark") }
                     else { Text("\(value) fps") }
                 }
             }
@@ -433,7 +459,7 @@ struct MovieView<PickerBar: View>: View {
                 ForEach(movie.rates.filter { $0 >= 60 }, id: \.self) { value in
                     Button { changeSpeed(value, slowed: true) } label: {
                         let title = "\(value / 30)× slower · \(value) fps"
-                        if value == movie.fps && movie.slowFactor > 1 { Label(title, systemImage: "checkmark") }
+                        if ready && value == movie.fps && movie.slowFactor > 1 { Label(title, systemImage: "checkmark") }
                         else { Text(title) }
                     }
                 }
@@ -450,14 +476,18 @@ struct MovieView<PickerBar: View>: View {
                     speedChoices
                 } label: {
                     HStack(spacing: 8) {
-                        Text(movie.isUHD ? "4K" : (movie.slowFactor > 1 ? "\(movie.slowFactor)× slow" : frameTitle(frame)))
-                        Text("\(movie.fps) fps")
+                        if movie.phase == .unavailable { Text("Format") }
+                        else {
+                            Text(movie.isUHD ? "4K" : (movie.slowFactor > 1 ? "\(movie.slowFactor)× slow" : frameTitle(frame)))
+                            Text("\(movie.fps) fps")
+                        }
                         Image(systemName: "chevron.down").font(.caption2)
                     }
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .frame(minHeight: 44).padding(.horizontal, 14).camProGlass(Capsule())
-                }.disabled(!ready).accessibilityLabel("Video frame and speed")
-                    .accessibilityValue("\(movie.quality), \(movie.fps) frames per second")
+                }.disabled(!ready && (movie.phase != .unavailable || (movie.rates.isEmpty && movie.ultraRates.isEmpty)))
+                    .accessibilityLabel("Video frame and speed")
+                    .accessibilityValue(movie.phase == .unavailable ? "Choose a format" : "\(movie.quality), \(movie.fps) frames per second")
             } else {
                 HStack(spacing: 8) {
                     if recording {
@@ -473,45 +503,49 @@ struct MovieView<PickerBar: View>: View {
             Spacer(minLength: 0)
             if canLeave {
                 Menu {
-                    if movie.canSetFocus || (movie.portraitEffect && camera.tests.allows(.tapFocus)) {
-                        Button(movie.canSetFocus ? "Resume autofocus" : "Reset depth selection", systemImage: "viewfinder") {
-                            currentMark = nil
-                            movie.resumeFocus()
+                    if ready {
+                        if movie.canSetFocus || (movie.portraitEffect && camera.tests.allows(.tapFocus)) {
+                            Button(movie.canSetFocus ? "Resume autofocus" : "Reset depth selection", systemImage: "viewfinder") {
+                                currentMark = nil
+                                movie.resumeFocus()
+                            }
                         }
-                    }
-                    if movie.canPull {
-                        Button("Pull focus", systemImage: "camera.macro") {
-                            tool = .focus
-                            panel = true
-                            marksOn = false
+                        if movie.canPull {
+                            Button("Pull focus", systemImage: "camera.macro") {
+                                tool = .focus
+                                panel = true
+                                marksOn = false
+                                resetPoints()
+                            }
+                        }
+                        Toggle("Tap marks A and B", isOn: Binding(get: { marksOn }, set: {
+                            marksOn = $0
+                            if !$0 { movie.resumeFocus() }
+                            panel = false
                             resetPoints()
+                        })).disabled(!movie.canSetFocus)
+                        if movie.canLockExposure && movie.shutter == .auto {
+                            Toggle("Lock exposure", isOn: Binding(get: { movie.exposureLocked }, set: movie.lockExposure))
                         }
+                        Toggle("Lock white balance", isOn: Binding(get: { movie.balanceLocked }, set: movie.lockBalance))
+                            .disabled(!movie.canLockBalance)
+                        Toggle("Grid", isOn: $grid)
+                        Button("Exposure") { tool = .light; panel = true }
+                        Divider()
+                        Button("Reset video look") {
+                            look = FilmLook(lens: .off, frame: frame, flares: movie.allowsFlares)
+                            if movie.shutter != .auto { movie.setShutter(.auto) }
+                            bias = 0
+                            movie.expose(0)
+                            if movie.balanceLocked { movie.lockBalance(false) }
+                            if movie.exposureLocked { movie.lockExposure(false) }
+                        }
+                        Divider()
                     }
-                    Toggle("Tap marks A and B", isOn: Binding(get: { marksOn }, set: {
-                        marksOn = $0
-                        if !$0 { movie.resumeFocus() }
-                        panel = false
-                        resetPoints()
-                    })).disabled(!movie.canSetFocus)
-                    if movie.canLockExposure && movie.shutter == .auto {
-                        Toggle("Lock exposure", isOn: Binding(get: { movie.exposureLocked }, set: movie.lockExposure))
-                    }
-                    Toggle("Lock white balance", isOn: Binding(get: { movie.balanceLocked }, set: movie.lockBalance))
-                        .disabled(!movie.canLockBalance)
-                    Toggle("Grid", isOn: $grid)
-                    Button("Exposure") { tool = .light; panel = true }
-                    Divider()
-                    Button("Reset video look") {
-                        look = FilmLook(lens: .off, frame: frame, flares: movie.allowsFlares)
-                        if movie.shutter != .auto { movie.setShutter(.auto) }
-                        bias = 0
-                        movie.expose(0)
-                        if movie.balanceLocked { movie.lockBalance(false) }
-                        if movie.exposureLocked { movie.lockExposure(false) }
-                    }
+                    diagnosticButton
                 } label: {
                     Image(systemName: "ellipsis").frame(width: 44, height: 44).camProGlass(Circle())
-                }.disabled(!ready).accessibilityLabel("Video controls")
+                }.disabled(!ready && movie.phase != .unavailable).accessibilityLabel("Video controls")
             }
         }
     }
@@ -522,7 +556,12 @@ struct MovieView<PickerBar: View>: View {
 
     @ViewBuilder private var status: some View {
         if movie.phase == .unavailable {
-            Button("Resume video") { open() }.buttonStyle(.bordered)
+            HStack {
+                Button("Retry") { open() }
+                if movie.rates.contains(30) && (clean4K || slow || rate != 30) {
+                    Button("Use HD 30") { changeSpeed(30, slowed: false) }
+                }
+            }.buttonStyle(.bordered)
         }
         if ready && movie.retryAvailable {
             Button("Retry saving clip") { movie.retry() }.buttonStyle(.bordered)
@@ -553,9 +592,6 @@ struct MovieView<PickerBar: View>: View {
         }
         if movie.isUHD && !recording { return "4K clean · Grade in Gallery" }
         if movie.slowFactor > 1 && !recording { return "Slow motion · Full frame, no effects" }
-        if !recording && ready && rate != movie.fps && !movie.rates.isEmpty && !movie.rates.contains(rate) {
-            return "\(movie.fps) fps on this camera"
-        }
         if movie.dim { return "More light needed for depth" }
         if !audio && !recording { return "Microphone off" }
         if !recording && camera.tests.active { return "Advanced overrides active" }
@@ -605,10 +641,15 @@ struct MovieView<PickerBar: View>: View {
             .disabled((!ready && !recording && movie.phase != .unavailable) || authorizing)
             .alert("Check microphone", isPresented: $microphoneAlert) {
                 if movie.microphone == .permission { Button("Settings") { microphoneSettings() } }
-                Button("Retry") { open() }
-                Button("Mute microphone") { audio = false; open() }
+                Button("Retry") { setAudio(true) }
+                if movie.microphone != .permission {
+                    Button("Try iPhone microphone") { setAudio(true, phone: true) }
+                }
+                Button("Mute microphone") { setAudio(false) }
                 Button("Cancel", role: .cancel) {}
-            } message: { Text(movie.microphone.explanation) }
+            } message: {
+                Text(movie.microphone.explanation + (movie.microphoneDetail.isEmpty ? "" : "\n" + movie.microphoneDetail))
+            }
             .accessibilityLabel(movie.phase == .unavailable ? "Retry video" : (recording ? "Stop recording" : "Record video"))
             if !landscape { Spacer(minLength: 0) }
             if recording && movie.canPull {

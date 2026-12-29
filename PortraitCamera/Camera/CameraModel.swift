@@ -271,6 +271,7 @@ struct PreviewState {
     var flarePoint = CGPoint(x: 0.5, y: 0.5)
     var mirrored = false
     var style = PhotoStyleAdjustment()
+    var styleRevision: UInt64 = 0
     var lens: CinematicLensEffect = .off
     var lensStrength = 0.75
     var zoom: CGFloat = 1
@@ -292,7 +293,7 @@ struct PreviewState {
     var nativeFPS = true
     var redraw = true
     var cachesPortraitFrame: Bool {
-        redraw && portrait && visible && editing && !live && !switching && !busy && !hidden
+        redraw && nativeFPS && !economy && portrait && visible && editing && !live && !switching && !busy && !hidden
     }
 
     var effects: Bool {
@@ -411,7 +412,10 @@ final class CameraModel: NSObject, ObservableObject {
             guard newValue != styles.value else { return }
             if tests.adjusted(newValue).isNeutral != tests.adjusted(styles.value).isNeutral { objectWillChange.send() }
             styles.value = newValue
-            updatePreview { $0.style = newValue }
+            updatePreview {
+                $0.style = newValue
+                $0.styleRevision &+= 1
+            }
             if captureMode == .portrait && tests.allows(.redraw) && tests.allows(.stylePreview) { refreshPortraitStyle() }
         }
     }
@@ -582,6 +586,7 @@ final class CameraModel: NSObject, ObservableObject {
     private var editingFrame: CVPixelBuffer?
     private var refreshPending = false
     private var lastDraw = -Double.infinity
+    private var renderedStyle: UInt64?
     private var lastAnalysis = -Double.infinity
     private var lastPreview = -Double.infinity
     private var lastEye: CGPoint?
@@ -591,7 +596,7 @@ final class CameraModel: NSObject, ObservableObject {
     @Published private(set) var exposureHeld = false
     @Published private(set) var focusHeld = false
 
-    let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session")
+    let sessionQueue = DispatchQueue(label: "com.privateportrait.camera.session", qos: .userInitiated)
     private let photoOutput = AVCapturePhotoOutput()
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var videoInput: AVCaptureDeviceInput?
@@ -2555,12 +2560,13 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard state.visible, !state.switching, !state.live else { return }
         let eyes = state.eyes && !state.manual
         let warnings = state.warnings
-        editingFrame = state.cachesPortraitFrame ? buffer : nil
-        guard state.effects || state.meter || warnings || eyes else { return }
+        guard state.effects || state.meter || warnings || eyes || state.cachesPortraitFrame else { return }
         let now = CACurrentMediaTime()
         let thermal = ProcessInfo.processInfo.thermalState
         let hot = thermal == .serious || thermal == .critical
         let constrained = state.economy || hot || ProcessInfo.processInfo.isLowPowerModeEnabled
+        if state.cachesPortraitFrame && !constrained { editingFrame = buffer }
+        else if editingFrame != nil { editingFrame = nil }
         let interval = hot ? 1.0 / 10 : (constrained || state.busy || !state.nativeFPS ? 1.0 / 15 : 1.0 / 30)
         let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
         let tick = timestamp.isFinite ? timestamp : now
@@ -2572,8 +2578,7 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         // fluctuates around 30 Hz. The renderer already bounds work in flight.
         let nativeCadence = state.nativeFPS && state.portrait && !constrained && !state.busy && state.quality != .detail
         if state.effects && (nativeCadence || tick < lastPreview || tick - lastPreview >= interval - 0.002) {
-            lastPreview = tick
-            drawEffects(buffer, state: state)
+            if drawEffects(buffer, state: state) { lastPreview = tick }
         }
         guard !state.busy, !state.editing, !hot, eyes || warnings,
               now - lastAnalysis >= (constrained || (state.portrait && state.effects) ? 1.5 : (state.effects ? 0.9 : 0.5)),
@@ -2591,15 +2596,18 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
     private func refreshPortraitStyle() {
         guideQueue.async { [weak self] in
             guard let self, self.editingFrame != nil, !self.refreshPending else { return }
+            let current = self.previewLock.withLock { self.previewState }
+            guard current.cachesPortraitFrame, current.styleRevision != self.renderedStyle else { return }
             self.refreshPending = true
-            let quality = self.previewLock.withLock { self.previewState.quality }
+            let quality = current.quality
             let fps: Double = quality == .smooth ? 60 : (quality == .detail ? 30 : 45)
             let delay = max(0, 1 / fps - (CACurrentMediaTime() - self.lastDraw))
             self.guideQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
                 self.refreshPending = false
                 let state = self.previewLock.withLock { self.previewState }
-                guard state.cachesPortraitFrame, state.effects, state.nativeFPS, !state.economy,
+                // The next camera frame may have already rendered this change.
+                guard state.cachesPortraitFrame, state.effects, state.styleRevision != self.renderedStyle,
                       let frame = self.editingFrame, CACurrentMediaTime() - self.lastDraw >= 0.014,
                       !ProcessInfo.processInfo.isLowPowerModeEnabled,
                       ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue else { return }
@@ -2608,9 +2616,8 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
-    private func drawEffects(_ buffer: CVPixelBuffer, state: PreviewState) {
-        lastDraw = CACurrentMediaTime()
-        effectDisplay.draw(buffer: buffer, state: state) { [self] small, points in
+    @discardableResult private func drawEffects(_ buffer: CVPixelBuffer, state: PreviewState) -> Bool {
+        let accepted = effectDisplay.draw(buffer: buffer, state: state) { [self] small, points in
             // The guide buffer is already oriented. Its luma rows start at the top,
             // while Core Image places the origin at the lower left.
             let lights = points.map { SIMD4<Float>($0.x, 1 - $0.y, $0.z, 0) }
@@ -2623,6 +2630,11 @@ extension CameraModel: AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             return result
         }
+        if accepted {
+            lastDraw = CACurrentMediaTime()
+            renderedStyle = state.styleRevision
+        }
+        return accepted
     }
 
     private func analyze(_ buffer: CVPixelBuffer, output: AVCaptureOutput, eyes: Bool, warnings: Bool, portrait: Bool, downsample: Bool) {
