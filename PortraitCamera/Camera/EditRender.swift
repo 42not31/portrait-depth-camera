@@ -5,12 +5,13 @@ import Photos
 import UIKit
 
 enum StillCrop: String, CaseIterable {
-    case original = "Original", square = "1:1", print = "4:5", screen = "16:9", scope = "2.39"
+    case original = "Original", portrait = "9:16", square = "1:1", print = "4:5", screen = "16:9", scope = "2.39"
     var ratio: CGFloat? {
         switch self {
         case .original: return nil
         case .square: return 1
-        case .print: return 1.25
+        case .portrait: return 9.0/16.0
+        case .print: return 0.8
         case .screen: return 16.0/9.0
         case .scope: return 2.39
         }
@@ -27,31 +28,49 @@ struct EditGrade: Equatable {
     var colour = 0.0
     var crop = StillCrop.original
     var turns = 0
+    var mirror = false
+    var offset = 0.0
+    var shadows = 0.0
+    var vibrance = 0.0
+    var vignette = 0.0
+    var cube: ColorCube?
+    var mix = 1.0
+
+    var transforms: Bool { turns != 0 || mirror || crop != .original }
+
+    func outputSize(_ original: CGSize, video: Bool) -> CGSize {
+        let w = turns.isMultiple(of: 2) ? original.width : original.height
+        let h = turns.isMultiple(of: 2) ? original.height : original.width
+        let ratio = crop.ratio ?? w / max(1, h)
+        let step: CGFloat = video ? 2 : 1
+        return CGSize(width: max(step, floor(min(w, h * ratio) / step + 0.00001) * step),
+                      height: max(step, floor(min(h, w / ratio) / step + 0.00001) * step))
+    }
 
     var needsColour: Bool {
         (film != .clean && intensity > 0) || light != 0 || contrast != 0 ||
-            highlights != 0 || warmth != 0 || colour != 0
+            highlights != 0 || warmth != 0 || colour != 0 || shadows != 0 ||
+            vibrance != 0 || vignette != 0 || (cube != nil && mix > 0)
     }
 
     func image(_ input: CIImage, still: Bool) -> CIImage {
         var working = input
-        if still {
+        if transforms {
             switch turns % 4 {
             case 1: working = working.oriented(.right)
             case 2: working = working.oriented(.down)
             case 3: working = working.oriented(.left)
             default: break
             }
-            if let aspect = crop.ratio {
-                let b = working.extent
-                let r = b.width > b.height ? aspect : 1 / aspect
-                let w = min(b.width, b.height * r).rounded(.down)
-                let h = min(b.height, b.width / r).rounded(.down)
-                let rect = CGRect(x: (b.midX - w/2).rounded(), y: (b.midY - h/2).rounded(), width: w, height: h)
-                working = working.cropped(to: rect)
-            }
-            working = working.transformed(by: CGAffineTransform(translationX: -working.extent.minX, y: -working.extent.minY))
+            if mirror { working = working.oriented(.upMirrored) }
+            let b = working.extent
+            let size = outputSize(input.extent.size, video: !still)
+            let x = ((b.width - size.width) * CGFloat(1 + offset) / 2).rounded()
+            let y = ((b.height - size.height) * CGFloat(1 - offset) / 2).rounded()
+            let rect = CGRect(origin: CGPoint(x: b.minX + x, y: b.minY + y), size: size)
+            working = working.cropped(to: rect)
         }
+        working = working.transformed(by: CGAffineTransform(translationX: -working.extent.minX, y: -working.extent.minY))
         if light != 0 { working = working.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: light]) }
         if warmth != 0 {
             working = working.applyingFilter("CITemperatureAndTint", parameters: [
@@ -59,9 +78,9 @@ struct EditGrade: Equatable {
                 "inputTargetNeutral": CIVector(x: 6500, y: 0)
             ])
         }
-        if highlights > 0 {
+        if highlights > 0 || shadows != 0 {
             working = working.applyingFilter("CIToneCurve", parameters: [
-                "inputPoint0": CIVector(x: 0, y: 0), "inputPoint1": CIVector(x: 0.25, y: 0.25),
+                "inputPoint0": CIVector(x: 0, y: 0), "inputPoint1": CIVector(x: 0.25, y: 0.25 + 0.13 * shadows),
                 "inputPoint2": CIVector(x: 0.5, y: 0.5 - 0.025 * highlights),
                 "inputPoint3": CIVector(x: 0.75, y: 0.75 - 0.09 * highlights),
                 "inputPoint4": CIVector(x: 1, y: 1 - 0.17 * highlights)
@@ -72,7 +91,17 @@ struct EditGrade: Equatable {
                 kCIInputContrastKey: 1 + contrast * 0.38, kCIInputSaturationKey: 1 + colour
             ])
         }
-        return film.render(working, amount: intensity)
+        if vibrance != 0 {
+            working = working.applyingFilter("CIVibrance", parameters: ["inputAmount": vibrance])
+        }
+        if vignette > 0 {
+            working = working.applyingFilter("CIVignette", parameters: [
+                kCIInputIntensityKey: 1.6 * vignette, kCIInputRadiusKey: 1.5
+            ])
+        }
+        working = film.render(working, amount: intensity)
+        if let cube { working = cube.apply(to: working, amount: mix) }
+        return working
     }
 }
 
@@ -129,22 +158,34 @@ enum EditRender {
     }
 
     static func composition(asset: AVAsset, grade: EditGrade, frameTime: CMTime) -> AVVideoComposition? {
-        guard grade.needsColour else { return nil }
+        guard grade.needsColour || grade.transforms else { return nil }
         let base = AVVideoComposition(asset: asset, applyingCIFiltersWithHandler: { request in
             autoreleasepool {
                 let source = request.sourceImage
-                let result = grade.image(source, still: false).cropped(to: source.extent)
+                let result = grade.image(source, still: false)
                 request.finish(with: result, context: context)
             }
         })
         // The CI convenience composition chooses a default cadence. Retain the
         // source frame interval (including 59.94) for normal-speed CamPro takes.
-        if let mutable = base.mutableCopy() as? AVMutableVideoComposition,
-           frameTime.isNumeric, frameTime.seconds >= 1.0/240, frameTime.seconds <= 1 {
+        guard let mutable = base.mutableCopy() as? AVMutableVideoComposition else { return nil }
+        if grade.transforms { mutable.renderSize = grade.outputSize(base.renderSize, video: true) }
+        if frameTime.isNumeric, frameTime.seconds >= 1.0/240, frameTime.seconds <= 1 {
             mutable.frameDuration = frameTime
-            return mutable
         }
-        return base
+        return mutable
+    }
+
+    static func frame(_ asset: AVAsset, at seconds: Double, grade: EditGrade, output: URL) async throws {
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        let result = try await generator.image(at: CMTime(seconds: seconds, preferredTimescale: 120000))
+        try Task.checkCancellation()
+        let image = grade.image(CIImage(cgImage: result.image), still: false)
+        try context.writeJPEGRepresentation(of: image.settingProperties([:]), to: output, colorSpace: space,
+            options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97])
     }
 
     static func previewComposition(_ asset: AVAsset, grade: EditGrade, frameTime: CMTime) async -> AVVideoComposition? {
@@ -170,7 +211,9 @@ enum EditRender {
         guard let encoder = AVAssetExportSession(asset: source, presetName: AVAssetExportPresetHighestQuality)
         else { throw EditError.export }
         if !cut.silent { encoder.audioMix = mix }
-        encoder.videoComposition = composition(asset: source, grade: grade, frameTime: frameTime)
+        let composition = composition(asset: source, grade: grade, frameTime: frameTime)
+        if (grade.needsColour || grade.transforms) && composition == nil { throw EditError.export }
+        encoder.videoComposition = composition
         encoder.outputURL = output
         encoder.outputFileType = .mov
         encoder.timeRange = cut.range
@@ -195,11 +238,18 @@ enum EditRender {
         let sound = try await file.loadTracks(withMediaType: .audio)
         let time = try await file.load(.duration)
         guard !pictures.isEmpty, abs(time.seconds - (cut.end - cut.start)) < 0.25 else { throw EditError.export }
+        if let expected = composition?.renderSize, let track = pictures.first {
+            let size = try await track.load(.naturalSize)
+            if abs(size.width - expected.width) > 1 || abs(size.height - expected.height) > 1 { throw EditError.export }
+        }
         guard cut.silent ? sound.isEmpty : (audio.isEmpty || !sound.isEmpty) else { throw EditError.audio }
     }
 
     static func save(_ url: URL, video: Bool) async throws {
         var identifier: String?
+        let permission = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard permission == .authorized || permission == .limited else { throw EditError.storage }
+        try Task.checkCancellation()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             identifier = request.placeholderForCreatedAsset?.localIdentifier

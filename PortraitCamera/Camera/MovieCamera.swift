@@ -211,10 +211,6 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     var allowsFilm: Bool { options.allows(.texture) }
     var allowsFlares: Bool { options.allows(.streaks) }
 
-    deinit {
-        if let lastClip { try? FileManager.default.removeItem(at: lastClip) }
-    }
-
     // The same serial queue stops the still session before claiming its cameras,
     // then serializes movie configuration, focus, frame delivery and writer state.
     private let queue: DispatchQueue
@@ -1428,7 +1424,7 @@ final class MovieCamera: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                     do {
                         try FileManager.default.moveItem(at: url, to: last)
                         DispatchQueue.main.async {
-                            if let old = self.lastClip { try? FileManager.default.removeItem(at: old) }
+                            RecentTake.replace(with: last)
                             self.lastClip = last
                         }
                     } catch { try? FileManager.default.removeItem(at: url) }

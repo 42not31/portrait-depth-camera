@@ -5,6 +5,7 @@ struct SettingsView: View {
     @ObservedObject var camera: CameraModel
     @ObservedObject var settings: CamProSettings
     @AppStorage("economicalPreview") private var economical = false
+    @AppStorage("camproHaptics") private var haptics = true
     @AppStorage("finderQuality") private var quality: FinderQuality = .balanced
     @AppStorage("cameraMinimal") private var minimal = true
     @Environment(\.dismiss) private var dismiss
@@ -17,7 +18,7 @@ struct SettingsView: View {
     }
 
     private func option(_ title: String, _ symbol: String, _ binding: Binding<Bool>) -> some View {
-        Toggle(isOn: binding) { Label(title, systemImage: symbol) }
+        Toggle(isOn: binding) { Label(title, systemImage: symbol) }.cameraTick(binding.wrappedValue)
     }
 
     var body: some View {
@@ -28,7 +29,7 @@ struct SettingsView: View {
                         ForEach(FinderQuality.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    .sensoryFeedback(.selection, trigger: quality)
+                    .cameraTick(quality)
                     option("Low power preview", "battery.75percent", $economical)
                 } header: {
                     Text("Viewfinder quality")
@@ -36,6 +37,7 @@ struct SettingsView: View {
                     Text(economical ? "Low power limits the effects preview to 448 pixels and 15 fps. Saved resolution stays the same." : quality.explanation + " This affects live effects only. Depth blur is applied on capture.")
                 }
                 Section("Viewfinder") {
+                    option("Control haptics", "hand.tap", $haptics)
                     option("Minimal controls", "viewfinder", $minimal)
                     Picker(selection: $settings.menuDisplayStyle) {
                         ForEach(MenuDisplayStyle.allCases) { style in
@@ -98,7 +100,7 @@ struct SettingsView: View {
                         Text("The microphone meter confirms input. If there is no signal, tap the mic to reconnect. In LiveContainer, check Settings → Privacy & Security → Microphone for the host app.")
                         Text("At 30 fps or below, Cinematic uses system depth when available. People uses subject separation for people only. Both effects are rendered into the saved clip.")
                         Text("Tap to focus. Hold to set a distance on supported cameras. Double-tap to track in Cinematic. Turn on focus marks and tap two positions, then switch between A and B during a take.")
-                        Text("Tap play to review or share the last take before leaving Video.")
+                        Text("Open Gallery to review, trim, grade and share your latest clip. Editing saves a separate copy.")
                     }
                 }
                 Section("About") {

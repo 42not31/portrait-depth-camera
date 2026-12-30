@@ -1,8 +1,20 @@
-# CamPro 3.2
+# CamPro 3.3
 
 A SwiftUI camera for iPhone with Photo, Portrait and Video in the same viewfinder. Main test device is iPhone 13. The deployment target is iOS 17. Camera capabilities are checked at runtime.
 
-## Recording fixes (source changes after Build 73)
+## Build 74 · Gallery and editor
+
+- Open the gallery from any camera mode. Change the grid size, or hold a thumbnail to add it to Picks. Picks stay in CamPro on this device. The latest take has a temporary shortcut across mode switches. For older captures, grant Photos read access.
+- Tap Edit on a clip. Select In or Out, drag the thumbnail strip, then use the frame buttons for precise adjustments. Play previews the selection. Save frame creates a JPEG of the current position with your edits. Mute removes audio from the exported copy.
+- Both editors offer film, saved and imported .cube LUTs, tonal adjustments, crop position, rotation and mirroring. Open the ellipsis menu for undo, redo and reset. Hold a photo to compare it with the original.
+- Save copy creates a JPEG or MOV in Photos. Keep the source for RAW, Live Photo, portrait depth, HDR or cinematic refocusing data. Edits are rendered into the copy.
+- The haptics switch controls CamPro feedback. Feedback pauses during movie recording.
+
+### Device checks
+
+Record a portrait clip with speech, switch to Photo, open the last take, trim both ends and save a frame. Export a rotated 16:9 copy with sound, then a muted 9:16 copy. Check both in Photos for orientation, framing and audio. Verify the original is unchanged. Repeat with a landscape clip and a still. Test limited Photos access and cancellation during export.
+
+## Recording fixes
 
 - Video keeps the selected resolution and rate during microphone recovery. If the camera cannot start, use **Format** to change the selection or **Use HD 30** where supported.
 - The mic menu can reconnect or try the iPhone microphone while keeping the viewfinder open. In LiveContainer the host still needs microphone permission. CamPro requires a signal before starting a sound take. Choose **Mute microphone** for silent shooting.

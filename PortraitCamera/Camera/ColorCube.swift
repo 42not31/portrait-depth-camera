@@ -209,6 +209,8 @@ struct LUTStudio: View {
         }
         .font(.subheadline.weight(.medium))
         .disabled(busy)
+        .cameraTick(maker)
+        .cameraTick(styles.value.cube?.name)
         .onAppear { refresh() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
             do { read(try result.get()) } catch { problem = error.localizedDescription }
@@ -284,7 +286,7 @@ struct LUTStudio: View {
                 Button("Neutral") { start(Grade()) }
             }.frame(minHeight: 44)
         }
-        .sensoryFeedback(.selection, trigger: channel)
+        .cameraTick(channel)
     }
 
     private func start(_ value: Grade) {

@@ -201,8 +201,19 @@ struct ContentView: View {
             }
         }
         .overlay { captureFeedbackOverlay }
-        .sensoryFeedback(.selection, trigger: camera.cinematicLensEffect)
-        .sensoryFeedback(.selection, trigger: camera.photoAspectRatio)
+        .cameraTick(camera.cinematicLensEffect)
+        .cameraTick(camera.photoFlashMode)
+        .cameraTick(camera.portraitLight)
+        .cameraTick(camera.portraitBlur)
+        .cameraTick(camera.isUsingFrontCamera)
+        .cameraTick(camera.livePhotosEnabled)
+        .cameraTick(camera.rawEnabled)
+        .cameraTick(isMenuOpen)
+        .cameraTick(activeMenuItem)
+        .cameraTick(galleryOpen)
+        .cameraTick(showMovie)
+        .cameraTick(focusAnimationID)
+        .cameraTick(camera.photoAspectRatio)
         .onChange(of: camera.isRunning) { _, running in if !running { cancelTimer() } }
         .overlay(alignment: .top) {
             if let message = camera.statusMessage, !camera.permissionDenied, !showMovie {
@@ -211,7 +222,9 @@ struct ContentView: View {
                 }.padding(.top, 58)
             }
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: camera.isCapturing) { _, active in active && camera.tests.allows(.shutterHaptic) }
+         .onChange(of: camera.isCapturing) { _, active in
+            if active && camera.tests.allows(.shutterHaptic) && !camera.livePhotosEnabled { CamTouch.play(.tap) }
+        }
         .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: editing)
         .onChange(of: quality, initial: true) { _, value in camera.finderQuality = value }
         .onChange(of: previewLayoutKey) { _, _ in focusPoint = nil }
@@ -689,7 +702,7 @@ struct ContentView: View {
                         .scaledToFill()
                         .id(camera.successfulCaptureID).transition(.opacity)
                 } else {
-                    Image(systemName: "photo")
+                    Image(systemName: "photo.on.rectangle")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.82))
                 }
@@ -829,7 +842,7 @@ struct ContentView: View {
             }
         }
         .padding(12)
-        .frame(width: min(360, CGFloat(columns) * (compact ? 64 : 84) + 24))
+        .frame(maxWidth: min(360, CGFloat(columns) * (compact ? 64 : 84) + 24))
         .cameraPanel()
         .padding(.bottom, 8)
         .accessibilityElement(children: .contain)
@@ -1120,7 +1133,7 @@ struct ContentView: View {
         .padding(.horizontal, 4)
         .frame(maxWidth: 236, minHeight: 46, maxHeight: 46)
         .camProGlass(Capsule())
-        .sensoryFeedback(.selection, trigger: displayedCaptureMode)
+        .cameraTick(displayedCaptureMode)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Capture mode")
         .lineLimit(1).minimumScaleFactor(0.75)
@@ -1441,8 +1454,10 @@ private struct StyleEditor: View {
         .overlay { RoundedRectangle(cornerRadius: 30, style: .continuous).strokeBorder(.white.opacity(0.105)).allowsHitTesting(false) }
         .padding(.horizontal, 8)
         .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: stylePage)
-        .sensoryFeedback(.selection, trigger: stylePage)
-        .sensoryFeedback(.selection, trigger: styles.preset)
+        .cameraTick(stylePage)
+        .cameraTick(styles.value.look)
+        .cameraTick(styles.value.print)
+        .cameraTick(styles.preset)
         .onAppear { camera.editingStyles(true) }
         .onDisappear { camera.editingStyles(false) }
     }
@@ -1762,7 +1777,9 @@ extension View {
 
     @ViewBuilder
     func camProGlass<S: Shape>(_ shape: S) -> some View {
-        if #available(iOS 26.0, *) {
+        if UIAccessibility.isReduceTransparencyEnabled {
+            self.background(Color(white: 0.13), in: shape)
+        } else if #available(iOS 26.0, *) {
             self.glassEffect(.regular, in: shape)
         } else {
             self.background(.regularMaterial, in: shape)
@@ -1773,12 +1790,13 @@ extension View {
     }
 }
 
-private struct CameraPressStyle: ButtonStyle {
+struct CameraPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduced
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .scaleEffect(configuration.isPressed && !reduced ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.78 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(reduced ? nil : .snappy(duration: 0.18), value: configuration.isPressed)
     }
 }
 
@@ -1851,7 +1869,10 @@ struct CameraDial: View {
                 .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                     let ratio = min(1, max(0, (drag.location.x - 6) / travel))
                     let next = limits.lowerBound + span * Double(ratio)
-                    if abs(next - value) > span / 500 || ratio == 0 || ratio == 1 { value = next }
+                    if abs(next - value) > span / 500 || ratio == 0 || ratio == 1 {
+                        if haptics && Int(fraction * 12) != Int(ratio * 12) { CamTouch.play() }
+                        value = next
+                    }
                 })
             }
             Image(systemName: end).frame(width: 20)
@@ -1861,10 +1882,10 @@ struct CameraDial: View {
         .padding(.horizontal, 12)
         .background(.white.opacity(0.075), in: Capsule())
         .accessibilityElement(children: .ignore)
-        .sensoryFeedback(.selection, trigger: Int(fraction * 10)) { _, _ in haptics }
         .accessibilityLabel(label)
         .accessibilityValue(String(format: "%.2f", value))
         .accessibilityAdjustableAction { direction in
+            if haptics { CamTouch.play() }
             let step = direction == .increment ? span / 40 : -span / 40
             value = min(limits.upperBound, max(limits.lowerBound, value + step))
         }
@@ -1936,5 +1957,87 @@ private struct HorizonGuide: View {
             }
         }
         .onDisappear { motion.stopDeviceMotionUpdates() }
+    }
+}
+
+// Keep feedback tied to discrete actions. Coalesce ticks from simultaneous UI
+// updates, e.g. changing a lens also resets the zoom. Never vibrate into a take.
+@MainActor
+enum CamTouch {
+    enum Event { case tick, tap, confirm, warning }
+    static var recording = false
+    private static var last = -Double.infinity
+    private static let selector = UISelectionFeedbackGenerator()
+    private static let impact = UIImpactFeedbackGenerator(style: .light)
+    private static let alert = UINotificationFeedbackGenerator()
+
+    static func play(_ event: Event = .tick) {
+        guard !recording, UserDefaults.standard.object(forKey: "camproHaptics") as? Bool != false else { return }
+        let now = CACurrentMediaTime()
+        if event == .tick && now - last < 0.065 { return }
+        last = now
+        switch event {
+        case .tick: selector.selectionChanged()
+        case .tap: impact.impactOccurred(intensity: 0.75)
+        case .confirm: alert.notificationOccurred(.success)
+        case .warning: alert.notificationOccurred(.warning)
+        }
+    }
+}
+
+extension View {
+    func cameraTick<T: Equatable>(_ value: T) -> some View {
+        onChange(of: value) { _, _ in CamTouch.play() }
+    }
+}
+
+struct CamChoice: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                .padding(.horizontal, 13).frame(minHeight: 36)
+                .foregroundStyle(selected ? Color.black : .white.opacity(0.85))
+                .background(selected ? Color.white : .clear, in: Capsule())
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(CameraPressStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+// Same moving white selection as the camera mode switcher.
+struct CameraRail<Option: Hashable & RawRepresentable>: View where Option.RawValue == String {
+    let options: [Option]
+    @Binding var selected: Option
+    @Namespace private var track
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    guard option != selected else { return }
+                    CamTouch.play()
+                    withAnimation(reduced ? nil : .snappy(duration: 0.23)) { selected = option }
+                } label: {
+                    Text(option.rawValue).font(.subheadline.weight(.semibold))
+                        .lineLimit(1).minimumScaleFactor(0.72)
+                        .foregroundStyle(option == selected ? Color.black : .white.opacity(0.85))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background {
+                            if option == selected {
+                                Capsule().fill(.white).padding(.vertical, 3)
+                                    .matchedGeometryEffect(id: "selection", in: track)
+                            }
+                        }.contentShape(Rectangle())
+                }
+                .buttonStyle(CameraPressStyle())
+                .accessibilityAddTraits(option == selected ? .isSelected : [])
+            }
+        }.padding(.horizontal, 4).camProGlass(Capsule())
     }
 }

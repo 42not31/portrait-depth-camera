@@ -163,7 +163,7 @@ struct PullControls: View {
                     CameraDial(value: Binding(get: { Double(readout.lens ?? position) }, set: {
                         readout.lens = Float($0)
                         camera.pull(to: Float($0), seconds: 0)
-                    }), limits: 0...1, label: "Lens position, near to far", start: "flower", end: "mountain.2", haptics: false)
+                    }), limits: 0...1, label: "Lens position, near to far", start: "flower", end: "mountain.2", haptics: allowLoupe)
                     Text(String(format: "%02d", Int((position * 100).rounded())))
                         .font(.footnote.monospacedDigit()).frame(width: 28)
                 }
@@ -176,6 +176,7 @@ struct PullControls: View {
 
     private func mark(_ title: String, value: Binding<Float?>) -> some View {
         Button {
+            CamTouch.play()
             if let target = value.wrappedValue { camera.pull(to: target, seconds: duration) }
             else { value.wrappedValue = readout.lens }
         } label: {

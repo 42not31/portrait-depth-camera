@@ -180,6 +180,7 @@ struct MovieView<PickerBar: View>: View {
         .padding(.vertical, 4)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true; open() }
         .onDisappear {
+            CamTouch.recording = false
             movie.stop()
             releaseBackgroundTime()
         }
@@ -194,7 +195,21 @@ struct MovieView<PickerBar: View>: View {
             CamProGallery(lastClip: movie.lastClip)
         }
         .onChange(of: look) { _, value in movie.setLook(value) }
-        .onChange(of: movie.phase) { _, phase in
+        .cameraTick(front)
+        .cameraTick(panel)
+        .cameraTick(frame)
+        .cameraTick(depth)
+        .cameraTick(look.lens)
+        .cameraTick(look.print)
+        .cameraTick(focusID)
+        .cameraTick(reviewing)
+        .cameraTick(audio)
+        .cameraTick(grid)
+        .onChange(of: movie.phase) { old, phase in
+            CamTouch.recording = phase == .starting || phase == .recording || phase == .saving
+            if phase == .ready && old == .saving {
+                CamTouch.play(movie.message == "Saved to Photos" ? .confirm : .tap)
+            } else if phase == .unavailable { CamTouch.play(.warning) }
             if phase == .ready || phase == .unavailable { releaseBackgroundTime() }
             if phase == .ready {
                 slow = movie.slowFactor > 1
@@ -342,7 +357,7 @@ struct MovieView<PickerBar: View>: View {
             }.accessibilityLabel("Close focus marks")
         }
         .padding(3).camProGlass(Capsule())
-        .sensoryFeedback(.selection, trigger: currentMark) { _, next in next != nil && !recording }
+        .cameraTick(currentMark)
     }
 
     private var recent: some View {
@@ -373,6 +388,7 @@ struct MovieView<PickerBar: View>: View {
     private func changeSpeed(_ value: Int, slowed: Bool, uhd: Bool = false) {
         guard movie.phase == .unavailable ||
             (ready && (value != movie.fps || slowed != (movie.slowFactor > 1) || uhd != movie.isUHD)) else { return }
+        CamTouch.play()
         if slowed { slowRate = value } else { rate = value }
         slow = slowed
         clean4K = uhd
@@ -717,9 +733,7 @@ struct MovieView<PickerBar: View>: View {
     private var tools: some View {
         VStack(spacing: 6) {
             if !recording && availableTools.count > 1 {
-                Picker("Movie tools", selection: $tool) {
-                    ForEach(availableTools, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented)
+                CameraRail(options: availableTools, selected: $tool)
             }
             if tool == .focus && movie.canPull {
                 PullControls(camera: movie, readout: movie.readout, magnify: $magnify, allowLoupe: ready && !movie.tracking)
@@ -783,12 +797,7 @@ struct MovieView<PickerBar: View>: View {
     }
 
     private func chip(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(text).font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 12).frame(minHeight: 44)
-                .foregroundStyle(selected ? Color.black : .white)
-                .background(selected ? Color.white : .clear, in: Capsule())
-        }.accessibilityAddTraits(selected ? .isSelected : [])
+        CamChoice(title: text, selected: selected, action: action)
     }
 
     private func requestRecording() {
